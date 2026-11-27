@@ -24,11 +24,41 @@ WHERE id=$1;
 EOF
 }
 
-get_notebook_language_stats() {
-    sqlite3 "$DB_FILE" <<EOF
-SELECT COUNT(*), SUM(CASE WHEN LOWER(language)='python' THEN 1 ELSE 0 END)
-FROM notebooks WHERE repository_id=$1;
-EOF
+# True (exit 0) if the .ipynb declares an R kernel. Checks, in order,
+# metadata.kernelspec.language, metadata.kernelspec.name ("ir"), and
+# metadata.language_info.name. Unreadable / non-JSON files are not R.
+is_r_notebook() {
+    python3 - "$1" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        md = json.load(f).get("metadata", {}) or {}
+except Exception:
+    sys.exit(1)
+ks = md.get("kernelspec", {}) or {}
+li = md.get("language_info", {}) or {}
+lang = (ks.get("language") or li.get("name") or "").strip().lower()
+sys.exit(0 if lang == "r" or (ks.get("name") or "").strip().lower() == "ir" else 1)
+PYEOF
+}
+
+# Keeps only the R-kernel notebooks from a semicolon-separated list of paths
+# (relative to $1). Prints the filtered semicolon-separated list.
+filter_r_notebooks() {
+    local repo_dir="$1" paths="$2" kept="" nb
+    IFS=';' read -ra _cand <<< "$paths"
+    for nb in "${_cand[@]}"; do
+        nb=$(echo "$nb" | xargs)
+        [ -z "$nb" ] && continue
+        if [ ! -f "$repo_dir/$nb" ]; then
+            log "[REPO] Skipping (not found): $nb" >&2
+        elif is_r_notebook "$repo_dir/$nb"; then
+            [ -n "$kept" ] && kept="${kept};${nb}" || kept="$nb"
+        else
+            log "[REPO] Skipping (not an R kernel): $nb" >&2
+        fi
+    done
+    echo "$kept"
 }
 
 get_or_create_repo_id() {
@@ -72,7 +102,7 @@ insert_notebooks_from_paths() {
             "SELECT id FROM notebooks WHERE repository_id=$repo_id AND name='$nb_path' LIMIT 1;")
         if [ -z "$existing" ]; then
             sqlite3 "$DB_FILE" \
-                "INSERT INTO notebooks (repository_id, name, language) VALUES ($repo_id, '$nb_path', 'python');"
+                "INSERT INTO notebooks (repository_id, name, language) VALUES ($repo_id, '$nb_path', 'r');"
             log "[REPO] Registered notebook: $nb_path" >&2
         fi
     done
@@ -86,10 +116,6 @@ process_repo() {
     log "[REPO] ── Starting: $REPO_NAME ──────────────────────────────"
     LOG_FILE="${LOG_DIR}/${REPO_NAME}.log"; > "$LOG_FILE"; export LOG_FILE
     create_repository_run "$REPO_ID" "$GITHUB_REPO"
-
-    # Single-repo mode: populate notebooks table from user-supplied URLs/paths.
-    # Batch mode: notebooks already in DB — this becomes a no-op.
-    insert_notebooks_from_paths "$REPO_ID" "$NOTEBOOK_PATHS"
 
     # Normalize NOTEBOOK_PATHS: strip GitHub blob URLs to relative paths
     # so all downstream code (notebooks.sh etc.) gets plain relative paths
@@ -107,21 +133,8 @@ process_repo() {
         return 0
     fi
 
-    stats=$(get_notebook_language_stats "$REPO_ID")
-    total_notebooks=$(echo "$stats" | cut -d'|' -f1)
-    python_notebooks=$(echo "$stats" | cut -d'|' -f2)
-    log "[REPO] Notebooks: total=$total_notebooks python=$python_notebooks"
-
-    if [ "$total_notebooks" -eq 0 ]; then
-        finalize_repository_run "$RUN_ID" "NO_NOTEBOOKS" "No notebooks found" "$(elapsed_sec "$REPO_START_TIME")"
-        return 0
-    fi
-    if [ "$python_notebooks" -eq 0 ]; then
-        finalize_repository_run "$RUN_ID" "NO_PYTHON_NOTEBOOKS" "No Python notebooks found" "$(elapsed_sec "$REPO_START_TIME")"
-        return 0
-    fi
-
-    # Clone into REPOS_DIR first, before any file operations
+    # Clone into REPOS_DIR first: the notebook language can only be read from
+    # the files themselves, so the clone has to come before any filtering.
     if [ -d "$REPO_DIR" ]; then
         log "[REPO] Repo already exists, pulling latest..."
         cd "$REPO_DIR" && git pull >> "$LOG_FILE" 2>&1 && cd - > /dev/null
@@ -135,43 +148,47 @@ process_repo() {
         return 0
     fi
 
-    # Auto-discover notebooks if none provided
+    # Discover notebooks if none were provided
     if [ -z "$NOTEBOOK_PATHS" ]; then
         log "[REPO] No notebook paths provided — auto-discovering .ipynb files..."
         discovered=""
         while IFS= read -r nb; do
             rel="${nb#$REPO_DIR/}"
             [ -n "$discovered" ] && discovered="${discovered};${rel}" || discovered="$rel"
-        done < <(find "$REPO_DIR" -name "*.ipynb" | sort)
+        done < <(find "$REPO_DIR" -name "*.ipynb" \
+                    -not -path "*/.ipynb_checkpoints/*" -not -name "*_output.ipynb" | sort)
 
         if [ -z "$discovered" ]; then
             finalize_repository_run "$RUN_ID" "NO_NOTEBOOKS" "No .ipynb files found in repo" "$(elapsed_sec "$REPO_START_TIME")"
             return 0
         fi
-
-        log "[REPO] Discovered notebooks: $discovered"
         NOTEBOOK_PATHS="$discovered"
-        insert_notebooks_from_paths "$REPO_ID" "$NOTEBOOK_PATHS"
     fi
 
-    process_requirements
+    # Keep only R-kernel notebooks (applies to discovered AND user-supplied paths)
+    NOTEBOOK_PATHS=$(filter_r_notebooks "$REPO_DIR" "$NOTEBOOK_PATHS")
+    if [ -z "$NOTEBOOK_PATHS" ]; then
+        finalize_repository_run "$RUN_ID" "NO_R_NOTEBOOKS" "No R-kernel notebooks found in repo" "$(elapsed_sec "$REPO_START_TIME")"
+        return 0
+    fi
+    log "[REPO] R notebooks: $NOTEBOOK_PATHS"
+    insert_notebooks_from_paths "$REPO_ID" "$NOTEBOOK_PATHS"
 
-    REQUIREMENTS_FILE="$REPO_DIR/requirements.txt"
-    if ! setup_pyenv_env "$REPO_DIR" "$REQUIREMENTS_FILE" "$SETUP_PATHS"; then
+    if ! setup_r_env "$REPO_DIR"; then
         finalize_repository_run "$RUN_ID" "$ENV_ERROR_TYPE" "$ENV_ERROR_MESSAGE" "$(elapsed_sec "$REPO_START_TIME")"
-        cleanup_pyenv_env; return 0
+        cleanup_r_env; return 0
     fi
 
-    if ! run_in_pyenv_env "$REPO_DIR"; then
+    if ! run_in_r_env "$REPO_DIR"; then
         analyze_env_error "$LOG_FILE"
         finalize_repository_run "$RUN_ID" "$ENV_ERROR_TYPE" "$ENV_ERROR_MESSAGE" "$(elapsed_sec "$REPO_START_TIME")"
-        cleanup_pyenv_env; return 0
+        cleanup_r_env; return 0
     fi
 
     NOTEBOOKS_COUNT=$(echo "$NOTEBOOK_PATHS" | awk -F';' '{print NF}')
     export NOTEBOOKS_COUNT
     compare_notebook_outputs
-    cleanup_pyenv_env
+    cleanup_r_env
 
     local total_time
     total_time=$(elapsed_sec "$REPO_START_TIME")
