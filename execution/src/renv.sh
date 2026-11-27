@@ -1,0 +1,370 @@
+#!/bin/bash
+
+# =============================================================================
+# renv.sh — R environment setup + notebook execution (replaces pyenv.sh)
+#
+# Design: "inject the harness, not the science".
+#   * The HARNESS (R, Rscript, jupyter/nbconvert, IRkernel with kernel "ir",
+#     renv, remotes, rmarkdown, knitr) is provided by the host — the GitHub
+#     Actions workflow, or the JupyterHub image in the sandbox. This script
+#     only CHECKS for it; it never installs R itself.
+#   * The repo's own SCIENCE dependencies are restored from, in priority order:
+#       1. renv.lock           -> renv::restore()
+#       2. DESCRIPTION         -> remotes::install_deps()
+#       3. neither             -> scan the notebooks for library()/require()/pkg::
+#                                 and install each package one by one (non-fatal)
+#
+# Scope (v1): R-kernel .ipynb notebooks only. .Rmd / .qmd / .R are not handled
+# here yet.
+#
+# Contract (same as pyenv.sh, so repo.sh / main.sh need only rename calls):
+#   setup_r_env <repo_dir>          sets ENV_ERROR_TYPE / ENV_ERROR_MESSAGE on failure
+#   run_in_r_env <repo_dir>         reads NOTEBOOK_PATHS, writes $LOG_DIR/notebook_execution_times.log
+#   cleanup_r_env
+#   analyze_env_error <log_file>
+#
+# Globals read:  REPO_NAME, NOTEBOOK_PATHS, LOG_FILE, LOG_DIR
+# Tunables:      R_LIB_BASE_DIR (default ~/.repo_rlibs)
+#                NB_CELL_TIMEOUT (seconds per cell, default 600)
+#                NB_TIMEOUT      (seconds per notebook, default 1800)
+# =============================================================================
+
+R_LIB_BASE_DIR="${R_LIB_BASE_DIR:-$HOME/.repo_rlibs}"
+NB_CELL_TIMEOUT="${NB_CELL_TIMEOUT:-600}"
+NB_TIMEOUT="${NB_TIMEOUT:-1800}"
+R_KERNEL_NAME="${R_KERNEL_NAME:-ir}"
+
+ENV_ERROR_TYPE=""
+ENV_ERROR_MESSAGE=""
+
+# Base/recommended packages that ship with R and must never be installed.
+R_BASE_PKGS=" base compiler datasets graphics grDevices grid methods parallel splines stats stats4 tcltk tools utils "
+
+
+# -----------------------------------------------------------------------------
+# check_r_harness()
+# Verifies the injected tooling is present. Fails fast with a specific error
+# type so a broken runner is not mistaken for a broken repo.
+# -----------------------------------------------------------------------------
+check_r_harness() {
+    local missing=""
+
+    command -v Rscript >/dev/null 2>&1 || missing="$missing Rscript"
+    command -v jupyter >/dev/null 2>&1 || missing="$missing jupyter"
+
+    if [ -z "$missing" ]; then
+        local pkg
+        for pkg in IRkernel renv remotes rmarkdown knitr; do
+            Rscript -e "quit(status = !requireNamespace('$pkg', quietly = TRUE))" \
+                >/dev/null 2>&1 || missing="$missing R:$pkg"
+        done
+        jupyter kernelspec list 2>/dev/null | grep -qw "$R_KERNEL_NAME" \
+            || missing="$missing kernel:$R_KERNEL_NAME"
+    fi
+
+    if [ -n "$missing" ]; then
+        log "[RENV] Harness incomplete, missing:$missing"
+        ENV_ERROR_TYPE="HARNESS_MISSING"
+        ENV_ERROR_MESSAGE="R harness incomplete, missing:$missing"
+        return 1
+    fi
+
+    log "[RENV] Harness OK: $(Rscript --version 2>&1 | head -1)"
+    return 0
+}
+
+
+# -----------------------------------------------------------------------------
+# detect_r_version()
+# Informational only (R itself is injected, not installed here). Reports the
+# version the repo asks for, so a mismatch is visible in the log.
+#   1. renv.lock   "R": { "Version": "4.3.1" }
+#   2. DESCRIPTION Depends: R (>= 4.1.0)
+# -----------------------------------------------------------------------------
+detect_r_version() {
+    local repo_dir="$1" requested=""
+
+    if [ -f "$repo_dir/renv.lock" ]; then
+        requested=$(grep -m1 -A3 '"R"' "$repo_dir/renv.lock" \
+            | grep -oE '"Version"[[:space:]]*:[[:space:]]*"[0-9.]+"' \
+            | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
+        [ -n "$requested" ] && log "[RENV] R version requested by renv.lock: $requested"
+    fi
+    if [ -z "$requested" ] && [ -f "$repo_dir/DESCRIPTION" ]; then
+        requested=$(grep -oE 'R[[:space:]]*\(>=?[[:space:]]*[0-9.]+\)' "$repo_dir/DESCRIPTION" \
+            | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
+        [ -n "$requested" ] && log "[RENV] R version requested by DESCRIPTION: $requested"
+    fi
+    [ -z "$requested" ] && log "[RENV] No R version declared by repo."
+
+    log "[RENV] R version in use: $(Rscript -e 'cat(as.character(getRversion()))' 2>/dev/null)"
+}
+
+
+# -----------------------------------------------------------------------------
+# install_packages_from_notebooks()
+# Fallback when the repo declares nothing. Extracts library(x), require(x),
+# requireNamespace("x") and x:: from the notebooks and installs each package
+# from CRAN, then Bioconductor. One by one, failures are non-fatal (mirrors
+# the pip loop in pyenv.sh).
+# -----------------------------------------------------------------------------
+install_packages_from_notebooks() {
+    local repo_dir="$1" pkgs="" nb full
+
+    IFS=';' read -ra _NBS <<< "$NOTEBOOK_PATHS"
+    for nb in "${_NBS[@]}"; do
+        nb=$(echo "$nb" | xargs)
+        full="$repo_dir/$nb"
+        [ -f "$full" ] || continue
+        # ipynb stores code as JSON strings, so quotes appear as \" — tolerate it.
+        pkgs="$pkgs
+$(grep -ohE '(library|require|requireNamespace|loadNamespace)\([[:space:]]*\\?["'"'"']?[A-Za-z][A-Za-z0-9.]*' "$full" \
+    | sed -E 's/.*\([[:space:]]*\\?["'"'"']?//')
+$(grep -ohE '[A-Za-z][A-Za-z0-9.]*::' "$full" | sed 's/:://')"
+    done
+
+    pkgs=$(echo "$pkgs" | grep -E '^[A-Za-z][A-Za-z0-9.]+$' | sort -u)
+
+    local final="" p
+    for p in $pkgs; do
+        case "$R_BASE_PKGS" in *" $p "*) continue ;; esac
+        final="$final $p"
+    done
+    final=$(echo "$final" | xargs)
+
+    if [ -z "$final" ]; then
+        log "[RENV] No package references found in notebooks."
+        return 0
+    fi
+    log "[RENV] Packages referenced by notebooks: $final"
+
+    for p in $final; do
+        log "[RENV] Installing: $p"
+        if (cd "$repo_dir" && Rscript -e "
+            p <- '$p'
+            if (!requireNamespace(p, quietly = TRUE))
+              install.packages(p, repos = 'https://cloud.r-project.org', quiet = TRUE)
+            if (!requireNamespace(p, quietly = TRUE) &&
+                requireNamespace('BiocManager', quietly = TRUE))
+              BiocManager::install(p, ask = FALSE, update = FALSE, quiet = TRUE)
+            quit(status = !requireNamespace(p, quietly = TRUE))
+        " >> "$LOG_FILE" 2>&1); then
+            log "[RENV] ✓ $p"
+        else
+            log "[RENV] ✗ $p (skipping, non-fatal)"
+        fi
+    done
+    return 0
+}
+
+
+# -----------------------------------------------------------------------------
+# setup_r_env()
+# Prepares an isolated R library for the repo and restores its dependencies.
+# The library lives OUTSIDE the repo (RENV_PATHS_LIBRARY / R_LIBS_USER) so the
+# clone stays clean.
+#
+# Sets globals: REPO_R_LIB_DIR
+# -----------------------------------------------------------------------------
+setup_r_env() {
+    local repo_dir="$1"
+
+    ENV_ERROR_TYPE=""
+    ENV_ERROR_MESSAGE=""
+
+    # --- 1. Harness ---
+    check_r_harness || return 1
+    detect_r_version "$repo_dir"
+
+    # --- 2. Fresh per-repo library, outside the clone ---
+    mkdir -p "$R_LIB_BASE_DIR"
+    REPO_R_LIB_DIR="$R_LIB_BASE_DIR/$REPO_NAME"
+    if [ -d "$REPO_R_LIB_DIR" ]; then
+        log "[RENV] Removing existing library at $REPO_R_LIB_DIR"
+        rm -rf "$REPO_R_LIB_DIR"
+    fi
+    mkdir -p "$REPO_R_LIB_DIR"
+    export REPO_R_LIB_DIR
+    export RENV_PATHS_LIBRARY="$REPO_R_LIB_DIR"   # honoured by renv, incl. repo's own activate.R
+    export R_LIBS_USER="$REPO_R_LIB_DIR"          # honoured by plain install.packages()
+    export RENV_CONFIG_PAK_ENABLED=FALSE
+    log "[RENV] Package library: $REPO_R_LIB_DIR"
+
+    # --- 3. Restore the repo's dependencies ---
+    if [ -f "$repo_dir/renv.lock" ]; then
+        log "[RENV] renv.lock found — running renv::restore()"
+        if ! (cd "$repo_dir" && Rscript -e 'renv::restore(prompt = FALSE)') >> "$LOG_FILE" 2>&1; then
+            log "[ERROR] [RENV] renv::restore() failed"
+            ENV_ERROR_TYPE="RENV_RESTORE_FAIL"
+            ENV_ERROR_MESSAGE="renv::restore() failed (see log)"
+            return 1
+        fi
+    elif [ -f "$repo_dir/DESCRIPTION" ]; then
+        log "[RENV] DESCRIPTION found — running remotes::install_deps()"
+        if ! (cd "$repo_dir" && Rscript -e \
+            'remotes::install_deps(".", dependencies = TRUE, upgrade = "never")') >> "$LOG_FILE" 2>&1; then
+            log "[ERROR] [RENV] install_deps() failed"
+            ENV_ERROR_TYPE="DESCRIPTION_INSTALL_FAIL"
+            ENV_ERROR_MESSAGE="remotes::install_deps() failed (see log)"
+            return 1
+        fi
+    else
+        log "[RENV] No renv.lock or DESCRIPTION — falling back to notebook scan."
+        install_packages_from_notebooks "$repo_dir"
+    fi
+
+    log "[RENV] Environment ready."
+    return 0
+}
+
+
+# -----------------------------------------------------------------------------
+# run_in_r_env()
+# Executes each R-kernel notebook in NOTEBOOK_PATHS with nbconvert, using the
+# IRkernel. Writes the same status lines to the exec log as pyenv.sh did, so
+# notebooks.sh / the comparison step are unaffected:
+#   SUCCESS | SUCCESS_WITH_ERRORS | EXEC_FAIL
+# --allow-errors keeps going past failing cells; per-cell and per-notebook
+# timeouts stop one bad repo from consuming the whole job.
+# -----------------------------------------------------------------------------
+run_in_r_env() {
+    local repo_dir="$1"
+
+    ENV_ERROR_TYPE=""
+    ENV_ERROR_MESSAGE=""
+
+    local EXEC_LOG="$LOG_DIR/notebook_execution_times.log"
+
+    if [ -z "$NOTEBOOK_PATHS" ]; then
+        log "[RENV] No NOTEBOOK_PATHS provided, nothing to execute."
+        ENV_ERROR_TYPE="NO_NOTEBOOK_PATHS"
+        ENV_ERROR_MESSAGE="NOTEBOOK_PATHS was empty"
+        return 1
+    fi
+
+    local timeout_cmd=""
+    command -v timeout >/dev/null 2>&1 && timeout_cmd="timeout $NB_TIMEOUT"
+
+    local any_executed=false
+
+    IFS=';' read -ra NOTEBOOKS <<< "$NOTEBOOK_PATHS"
+    for NOTEBOOK_PATH in "${NOTEBOOKS[@]}"; do
+        NOTEBOOK_PATH=$(echo "$NOTEBOOK_PATH" | xargs)
+        local full_path="$repo_dir/$NOTEBOOK_PATH"
+
+        if [ ! -f "$full_path" ]; then
+            log "[RENV] Notebook not found: $full_path"
+            echo "EXEC_FAIL|$REPO_NAME|$NOTEBOOK_PATH|0|NOTEBOOK_NOT_FOUND" | tee -a "$EXEC_LOG"
+            continue
+        fi
+
+        local notebook_dir base_name output_nb
+        notebook_dir=$(dirname "$full_path")
+        base_name=$(basename "$NOTEBOOK_PATH" .ipynb)
+        output_nb="$notebook_dir/${base_name}_output.ipynb"
+
+        log "[RENV] Executing notebook: $NOTEBOOK_PATH"
+        local start_ts end_ts duration exit_code=0
+        start_ts=$(date +%s)
+
+        # Run from the notebook's own directory so relative paths resolve.
+        # '|| exit_code=$?' keeps a failing notebook from aborting under set -e.
+        (
+            cd "$notebook_dir"
+            $timeout_cmd jupyter nbconvert \
+                --to notebook \
+                --execute \
+                --allow-errors \
+                --ExecutePreprocessor.kernel_name="$R_KERNEL_NAME" \
+                --ExecutePreprocessor.timeout="$NB_CELL_TIMEOUT" \
+                "$(basename "$NOTEBOOK_PATH")" \
+                --output "${base_name}_output.ipynb" \
+                >> "$LOG_FILE" 2>&1
+        ) || exit_code=$?
+
+        end_ts=$(date +%s)
+        duration=$(( end_ts - start_ts ))
+
+        if [ ! -f "$output_nb" ]; then
+            log "[RENV] Output notebook not created for $NOTEBOOK_PATH (exit $exit_code)"
+            echo "EXEC_FAIL|$REPO_NAME|$NOTEBOOK_PATH|$duration" | tee -a "$EXEC_LOG"
+            continue
+        fi
+
+        any_executed=true
+
+        if grep -q '"output_type": "error"' "$output_nb"; then
+            log "[RENV] Notebook executed with errors: $NOTEBOOK_PATH"
+            echo "SUCCESS_WITH_ERRORS|$REPO_NAME|$NOTEBOOK_PATH|$duration" | tee -a "$EXEC_LOG"
+        else
+            log "[RENV] Notebook executed successfully: $NOTEBOOK_PATH"
+            echo "SUCCESS|$REPO_NAME|$NOTEBOOK_PATH|$duration" | tee -a "$EXEC_LOG"
+        fi
+    done
+
+    if [ "$any_executed" = false ]; then
+        ENV_ERROR_TYPE="NOTEBOOK_EXECUTION_ERROR"
+        ENV_ERROR_MESSAGE="No notebooks were successfully executed"
+        return 1
+    fi
+
+    return 0
+}
+
+
+# -----------------------------------------------------------------------------
+# cleanup_r_env() — remove the repo's package library.
+# -----------------------------------------------------------------------------
+cleanup_r_env() {
+    if [ -n "$REPO_R_LIB_DIR" ] && [ -d "$REPO_R_LIB_DIR" ]; then
+        log "[RENV] Cleaning up library: $REPO_R_LIB_DIR"
+        rm -rf "$REPO_R_LIB_DIR"
+    fi
+}
+
+
+# -----------------------------------------------------------------------------
+# analyze_env_error() — classify a failed run from the log. Runs after
+# run_in_r_env fails. Sets ENV_ERROR_TYPE / ENV_ERROR_MESSAGE.
+# Order matters: most specific first.
+# -----------------------------------------------------------------------------
+analyze_env_error() {
+    local log_file="$1"
+    local error_type="ENV_RUN_FAIL"
+    local error_message="Environment execution failed"
+
+    if grep -qi "NoSuchKernel\|No such kernel" "$log_file"; then
+        error_type="KERNEL_NOT_FOUND"
+        error_message="Jupyter kernel '$R_KERNEL_NAME' not found"
+    elif grep -qiE "there is no package called|package .* required but not available|could not find package" "$log_file"; then
+        error_type="PACKAGE_NOT_FOUND"
+        local missing
+        missing=$(grep -oE "there is no package called [‘'\"]?[A-Za-z0-9.]+" "$log_file" | head -1 \
+                  | grep -oE "[A-Za-z0-9.]+$")
+        error_message="Missing R package: ${missing:-unknown}"
+    elif grep -qiE "package or namespace load failed|loadNamespace|unable to load shared object" "$log_file"; then
+        error_type="NAMESPACE_LOAD_ERROR"
+        error_message="R package or namespace failed to load"
+    elif grep -qiE "installation of package.*had non-zero exit status|compilation failed|configuration failed" "$log_file"; then
+        error_type="PACKAGE_INSTALL_ERROR"
+        error_message="R package failed to build (likely a missing system library)"
+    elif grep -qiE "cannot allocate vector|cannot allocate memory" "$log_file"; then
+        error_type="MEMORY_ERROR"
+        error_message="Out of memory error"
+    elif grep -qiE "TimeoutError|Cell execution timed out|timed out" "$log_file"; then
+        error_type="TIMEOUT_ERROR"
+        error_message="Execution timed out"
+    elif grep -qiE "cannot open (the )?connection|cannot open file|No such file or directory" "$log_file"; then
+        error_type="FILE_ERROR"
+        error_message="A file the notebook needs could not be opened"
+    elif grep -qiE "Could not resolve host|URLError|cannot open URL|download.* failed" "$log_file"; then
+        error_type="NETWORK_ERROR"
+        error_message="Network connection error"
+    elif grep -qi "nbconvert.*failed\|Error executing the notebook\|Error executing notebook" "$log_file"; then
+        error_type="NOTEBOOK_EXECUTION_ERROR"
+        error_message="Failed to execute notebook"
+    fi
+
+    ENV_ERROR_TYPE="$error_type"
+    ENV_ERROR_MESSAGE="$error_message"
+}
