@@ -86,6 +86,19 @@ jobs:
             "${{ steps.discover.outputs.notebooks }}" \
             | bash run.sh
 
+      - name: Check pipeline outcome
+        if: always()
+        run: |
+          echo "---- last 60 lines of the newest pipeline log ----"
+          LOG=$(ls -t execution/output/logs/* 2>/dev/null | head -n 1)
+          [ -n "$LOG" ] && tail -n 60 "$LOG" || echo "(no log found)"
+          STATUS=$(sqlite3 execution/output/db/db.sqlite \
+            "SELECT run_status FROM repository_runs ORDER BY id DESC LIMIT 1;" 2>/dev/null)
+          echo "run_status: $STATUS"
+          if [ "$STATUS" != "SUCCESS" ]; then
+            echo "::error::Execution pipeline did not succeed (run_status=$STATUS)"; exit 1
+          fi
+
       - name: Import execution evidence
         run: |
           python3 pipeline/import_execution.py \
@@ -138,3 +151,4 @@ jobs:
           path: |
             scores.json
             notebooks.json
+            execution/output/logs/

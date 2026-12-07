@@ -186,7 +186,15 @@ setup_r_env() {
     mkdir -p "$REPO_R_LIB_DIR"
     export REPO_R_LIB_DIR
     export RENV_PATHS_LIBRARY="$REPO_R_LIB_DIR"   # renv root (it adds platform subfolders below this)
-    export R_LIBS_USER="$REPO_R_LIB_DIR"          # honoured by plain install.packages()
+    # The harness (IRkernel, renv, remotes, ...) may live in a user library
+    # (e.g. on CI runners where the system library is not writable). Remember
+    # where R finds it BEFORE we override R_LIBS_USER, and keep it on the path
+    # behind the repo's own library. Captured once so batch mode stays stable.
+    if [ -z "${HARNESS_R_LIBS:-}" ]; then
+        HARNESS_R_LIBS=$(Rscript -e 'cat(.libPaths(), sep = ":")' 2>/dev/null | tail -n 1)
+        export HARNESS_R_LIBS
+    fi
+    export R_LIBS_USER="$REPO_R_LIB_DIR${HARNESS_R_LIBS:+:$HARNESS_R_LIBS}"   # repo lib first
     export RENV_CONFIG_PAK_ENABLED=FALSE
     log "[RENV] Package library: $REPO_R_LIB_DIR"
 
@@ -219,7 +227,7 @@ setup_r_env() {
             ENV_ERROR_MESSAGE="renv::restore() produced an empty library"
             return 1
         fi
-        export R_LIBS_USER="$renv_lib"
+        export R_LIBS_USER="$renv_lib${HARNESS_R_LIBS:+:$HARNESS_R_LIBS}"
         log "[RENV] renv library in use: $renv_lib"
     elif [ -f "$repo_dir/DESCRIPTION" ]; then
         log "[RENV] DESCRIPTION found — running remotes::install_deps()"
