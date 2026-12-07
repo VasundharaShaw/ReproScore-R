@@ -185,7 +185,7 @@ setup_r_env() {
     fi
     mkdir -p "$REPO_R_LIB_DIR"
     export REPO_R_LIB_DIR
-    export RENV_PATHS_LIBRARY="$REPO_R_LIB_DIR"   # honoured by renv, incl. repo's own activate.R
+    export RENV_PATHS_LIBRARY="$REPO_R_LIB_DIR"   # renv root (it adds platform subfolders below this)
     export R_LIBS_USER="$REPO_R_LIB_DIR"          # honoured by plain install.packages()
     export RENV_CONFIG_PAK_ENABLED=FALSE
     log "[RENV] Package library: $REPO_R_LIB_DIR"
@@ -199,6 +199,28 @@ setup_r_env() {
             ENV_ERROR_MESSAGE="renv::restore() failed (see log)"
             return 1
         fi
+
+        # renv adds its own platform/R-version subfolders below RENV_PATHS_LIBRARY
+        # (e.g. <lib>/macos/R-4.6/<arch>/), so R_LIBS_USER must point at the
+        # directory renv actually used, not at the one we handed it. Ask renv.
+        # (tail -n 1: renv may print startup messages before the path.)
+        local renv_lib
+        renv_lib=$(cd "$repo_dir" && Rscript -e 'cat(renv::paths$library(project = "."))' 2>/dev/null | tail -n 1)
+        if [ -z "$renv_lib" ] || [ ! -d "$renv_lib" ]; then
+            log "[ERROR] [RENV] Could not locate the renv project library (got: '$renv_lib')"
+            ENV_ERROR_TYPE="RENV_RESTORE_FAIL"
+            ENV_ERROR_MESSAGE="renv restore finished but its library could not be located"
+            return 1
+        fi
+        # Sanity check: the lockfile lists packages, so the library must not be empty.
+        if grep -q '"Package"' "$repo_dir/renv.lock" && [ -z "$(ls -A "$renv_lib" 2>/dev/null)" ]; then
+            log "[ERROR] [RENV] renv::restore() reported success but the library is empty: $renv_lib"
+            ENV_ERROR_TYPE="RENV_RESTORE_FAIL"
+            ENV_ERROR_MESSAGE="renv::restore() produced an empty library"
+            return 1
+        fi
+        export R_LIBS_USER="$renv_lib"
+        log "[RENV] renv library in use: $renv_lib"
     elif [ -f "$repo_dir/DESCRIPTION" ]; then
         log "[RENV] DESCRIPTION found — running remotes::install_deps()"
         if ! (cd "$repo_dir" && Rscript -e \
