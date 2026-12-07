@@ -96,7 +96,9 @@ find_env_file() {
 
 # Guard for scripts that call install.packages() without choosing a mirror:
 # non-interactive R would otherwise abort ("trying to use CRAN without setting a mirror").
-R_REPOS_GUARD='r <- getOption("repos"); if (is.null(r) || isTRUE(unname(r["CRAN"]) == "@CRAN@") || is.na(unname(r["CRAN"]))) options(repos = c(r[setdiff(names(r), "CRAN")], CRAN = "https://cloud.r-project.org"))'
+# On macOS also prefer CRAN binaries: Homebrew's R defaults to compiling from
+# source, which turns a tidyverse install into a 20+ minute build.
+R_REPOS_GUARD='r <- getOption("repos"); if (is.null(r) || isTRUE(unname(r["CRAN"]) == "@CRAN@") || is.na(unname(r["CRAN"]))) options(repos = c(r[setdiff(names(r), "CRAN")], CRAN = "https://cloud.r-project.org")); if (Sys.info()[["sysname"]] == "Darwin") options(pkgType = "both")'
 
 
 # -----------------------------------------------------------------------------
