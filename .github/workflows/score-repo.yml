@@ -13,43 +13,70 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Checkout ReproScore-Any
+      - name: Checkout ReproScore-R
         uses: actions/checkout@v4
 
-      - name: System dependencies (pyenv build toolchain + sqlite)
+      - name: System dependencies (R package build libs + sqlite)
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            sqlite3 make build-essential libssl-dev zlib1g-dev \
-            libbz2-dev libreadline-dev libsqlite3-dev libffi-dev \
-            liblzma-dev tk-dev libncursesw5-dev xz-utils curl git
+            sqlite3 curl git build-essential \
+            libcurl4-openssl-dev libssl-dev libxml2-dev libgit2-dev \
+            libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libfribidi-dev \
+            libpng-dev libtiff-dev libjpeg-dev libicu-dev
 
-      - name: Install pyenv
-        run: |
-          curl https://pyenv.run | bash
-          echo "$HOME/.pyenv/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.pyenv/shims" >> "$GITHUB_PATH"
-          echo "PYENV_ROOT=$HOME/.pyenv" >> "$GITHUB_ENV"
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
 
-      - name: Base Python tooling (RRS scorer + notebook compare)
+      - name: Base Python tooling (jupyter, RRS scorer, notebook compare)
         run: |
           python3 -m pip install --upgrade pip
           pip install jupyter nbconvert nbformat nbclient nbdime
           pip install -r requirements.txt
 
-      - name: Discover notebooks
+      - name: R harness (IRkernel, renv, remotes, rmarkdown, knitr)
+        run: |
+          Rscript -e 'install.packages(c("IRkernel","renv","remotes","rmarkdown","knitr"))'
+          Rscript -e 'IRkernel::installspec(user = TRUE)'
+          jupyter kernelspec list
+          Rscript -e 'for (p in c("IRkernel","renv","remotes","rmarkdown","knitr")) stopifnot(requireNamespace(p, quietly = TRUE))'
+
+      - name: Discover R notebooks
         id: discover
         run: |
           rm -rf /tmp/probe
           git clone --depth 1 "${{ github.event.inputs.repo_url }}" /tmp/probe
-          NBS=$(cd /tmp/probe && find . -name '*.ipynb' \
-                  -not -path '*/.ipynb_checkpoints/*' \
-                  | sed 's|^\./||' | paste -sd ';' -)
+          NBS=$(python3 - <<'PY'
+          import json, os
+          root = "/tmp/probe"
+          found = []
+          for d, dirs, files in os.walk(root):
+              dirs[:] = [x for x in dirs if x not in (".git", ".ipynb_checkpoints")]
+              for f in files:
+                  if not f.endswith(".ipynb") or f.endswith("_output.ipynb"):
+                      continue
+                  path = os.path.join(d, f)
+                  try:
+                      nb = json.load(open(path, encoding="utf-8"))
+                  except Exception:
+                      continue
+                  md = nb.get("metadata", {})
+                  ks = md.get("kernelspec", {}) or {}
+                  li = md.get("language_info", {}) or {}
+                  lang = (ks.get("language") or li.get("name") or "").lower()
+                  if lang == "r" or ks.get("name") == "ir":
+                      found.append(os.path.relpath(path, root))
+          print(";".join(sorted(found)))
+          PY
+          )
           if [ -z "$NBS" ]; then
-            echo "::error::No .ipynb notebooks found in repo"; exit 1
+            echo "::error::No R-kernel .ipynb notebooks found in repo"; exit 1
           fi
           echo "notebooks=$NBS" >> "$GITHUB_OUTPUT"
-          echo "Discovered notebooks: $NBS"
+          echo "Discovered R notebooks: $NBS"
 
       - name: Run execution pipeline (ROS evidence)
         run: |
