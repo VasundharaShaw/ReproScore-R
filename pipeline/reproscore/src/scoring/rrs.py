@@ -3,7 +3,8 @@ pipeline/reproscore/scoring/rrs.py
 ===================================
 Reproducibility Readiness Score (RRS) — static analysis of repository artefacts.
 
-Vendored from github.com/myVSR/reproscore — do not edit directly.
+Vendored from github.com/myVSR/reproscore, extended for R in ReproScore-R
+(Category E: renv.lock, DESCRIPTION, install.R, renv bootstrap, R version).
 One change from upstream: notebook_paths imported from local utils package.
 """
 
@@ -162,6 +163,55 @@ def _find_readme(repo: Path) -> Optional[Path]:
 
 
 # ---------------------------------------------------------------------------
+# R ecosystem helpers (ReproScore-R)
+# ---------------------------------------------------------------------------
+
+# Directories where Binder-style repos keep their environment files.
+_ENV_DIRS = ["", ".binder", "binder"]
+
+
+def _find_env_file(repo: Path, name: str) -> Optional[Path]:
+    """First existing <dir>/<name> for dir in ('', '.binder', 'binder')."""
+    for d in _ENV_DIRS:
+        fp = (repo / d / name) if d else (repo / name)
+        if fp.is_file():
+            return fp
+    return None
+
+
+def _parse_description(fp: Path) -> Dict[str, List[Tuple[str, str]]]:
+    """Parse an R DESCRIPTION (DCF) file.
+
+    Returns {field: [(package, version_spec), ...]} for the dependency fields
+    Depends / Imports / LinkingTo / Suggests (the base 'R' entry is kept under
+    Depends so callers can read the declared R version). version_spec is the
+    text inside parentheses, e.g. '>= 1.0' or '== 2.1', or '' when absent.
+    """
+    text = fp.read_text(errors="replace")
+    fields: Dict[str, str] = {}
+    key = None
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t") and key:
+            fields[key] += " " + line.strip()
+        elif ":" in line and not line.startswith("#"):
+            key, _, val = line.partition(":")
+            key = key.strip()
+            fields[key] = val.strip()
+    out: Dict[str, List[Tuple[str, str]]] = {}
+    for fld in ("Depends", "Imports", "LinkingTo", "Suggests"):
+        items: List[Tuple[str, str]] = []
+        for part in fields.get(fld, "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            m = re.match(r"([A-Za-z][A-Za-z0-9.]*)\s*(?:\(([^)]*)\))?", part)
+            if m:
+                items.append((m.group(1), (m.group(2) or "").strip()))
+        out[fld] = items
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Sub-metric detectors — 26 atomic sub-metrics
 # ---------------------------------------------------------------------------
 
@@ -184,6 +234,14 @@ class _SubMetricDetectors:
                     file_path=fname,
                     deduction_reason=f"Lockfile found: {fname}",
                 )
+        # R: renv.lock, also in Binder-style .binder/ or binder/ directories
+        renv_lock = _find_env_file(repo, "renv.lock")
+        if renv_lock is not None:
+            return SubMetricEvidence(
+                metric_id="dep_pinning", category="E", raw_score=100,
+                file_path=str(renv_lock.relative_to(repo)),
+                deduction_reason=f"Lockfile found: {renv_lock.relative_to(repo)}",
+            )
 
         pin_exact = re.compile(r'==\s*\d+[\.\d]*')
         pin_constrained = re.compile(r'[><=!]=?\s*\d')
@@ -240,11 +298,68 @@ class _SubMetricDetectors:
                 fix_suggestion=f"Pin versions in {fname} (e.g. numpy==1.24.3) or use uv.lock/poetry.lock.",
             )
 
+        # R: DESCRIPTION (Imports/Depends, version constraints in parentheses)
+        desc = repo / "DESCRIPTION"
+        if desc.is_file():
+            parsed = _parse_description(desc)
+            deps = [(n, v) for fld in ("Depends", "Imports", "LinkingTo")
+                    for (n, v) in parsed.get(fld, []) if n != "R"]
+            total = len(deps)
+            if total == 0:
+                return SubMetricEvidence(
+                    metric_id="dep_pinning", category="E", raw_score=20,
+                    file_path="DESCRIPTION",
+                    deduction_reason="DESCRIPTION present but lists no Imports/Depends packages",
+                    fix_suggestion="List dependencies in DESCRIPTION and snapshot them with renv::snapshot().",
+                )
+            pinned = sum(1 for _, v in deps if v.startswith("=="))
+            constrained = sum(1 for _, v in deps if v)
+            if pinned >= total:
+                return SubMetricEvidence(
+                    metric_id="dep_pinning", category="E", raw_score=80,
+                    file_path="DESCRIPTION",
+                    deduction_reason=f"All {total} dependencies exactly pinned in DESCRIPTION",
+                    fix_suggestion="Use renv.lock for stronger guarantees (renv::snapshot()).",
+                )
+            if constrained > 0:
+                frac = (pinned + 0.5 * max(0, constrained - pinned)) / total
+                return SubMetricEvidence(
+                    metric_id="dep_pinning", category="E", raw_score=round(50 + frac * 20),
+                    file_path="DESCRIPTION",
+                    deduction_reason=f"{pinned}/{total} pinned; {constrained}/{total} constrained in DESCRIPTION",
+                    fix_suggestion="Commit an renv.lock (renv::snapshot()) to pin exact versions.",
+                )
+            return SubMetricEvidence(
+                metric_id="dep_pinning", category="E", raw_score=20,
+                file_path="DESCRIPTION",
+                deduction_reason=f"DESCRIPTION has {total} dependencies but no version constraints",
+                fix_suggestion="Commit an renv.lock (renv::snapshot()) to pin exact versions.",
+            )
+
+        # R: install script that installs specific versions
+        install_r = _find_env_file(repo, "install.R")
+        if install_r is not None:
+            content = install_r.read_text(errors="replace")
+            rel = str(install_r.relative_to(repo))
+            if re.search(r'install_version\s*\(', content) or re.search(r'versions::install', content):
+                return SubMetricEvidence(
+                    metric_id="dep_pinning", category="E", raw_score=60,
+                    file_path=rel,
+                    deduction_reason=f"{rel} installs specific package versions",
+                    fix_suggestion="Use renv.lock (renv::snapshot()) for a complete, verifiable pin.",
+                )
+            return SubMetricEvidence(
+                metric_id="dep_pinning", category="E", raw_score=20,
+                file_path=rel,
+                deduction_reason=f"{rel} installs packages without version pins",
+                fix_suggestion="Use renv.lock (renv::snapshot()) to pin exact versions.",
+            )
+
         return SubMetricEvidence(
             metric_id="dep_pinning", category="E", raw_score=0,
             file_path=None,
             deduction_reason="No dependency specification file found",
-            fix_suggestion="Add requirements.txt with pinned versions or a lockfile.",
+            fix_suggestion="Add requirements.txt (Python) or renv.lock (R) with pinned versions.",
         )
 
     @staticmethod
@@ -325,6 +440,22 @@ class _SubMetricDetectors:
                     deduction_reason=f"Environment bootstrap script found: {fname}",
                 )
 
+        # R: renv bootstrap (renv/activate.R) or an R install script
+        if (repo / "renv" / "activate.R").is_file():
+            return SubMetricEvidence(
+                metric_id="env_bootstrap", category="E", raw_score=100,
+                file_path="renv/activate.R",
+                deduction_reason="renv project bootstrap found (renv/activate.R)",
+            )
+        for fname in ["install.R", "setup.R", "install_packages.R", "install_deps.R", "postBuild"]:
+            fp = _find_env_file(repo, fname)
+            if fp is not None:
+                return SubMetricEvidence(
+                    metric_id="env_bootstrap", category="E", raw_score=100,
+                    file_path=str(fp.relative_to(repo)),
+                    deduction_reason=f"Environment bootstrap script found: {fp.relative_to(repo)}",
+                )
+
         makefile = repo / "Makefile"
         if makefile.exists():
             content = makefile.read_text(errors="replace")
@@ -346,6 +477,7 @@ class _SubMetricDetectors:
                 "make setup", "make install", "make env",
                 "bash install.sh", "./install.sh", "./bootstrap.sh",
                 "./setup.sh", "bash setup.sh",
+                "renv::restore", "remotes::install_deps", "devtools::install_deps",
             ]
             if any(m in content for m in one_cmd_markers):
                 return SubMetricEvidence(
@@ -372,14 +504,39 @@ class _SubMetricDetectors:
                 deduction_reason=f"Python version declared via pyenv: {ver}",
             )
 
-        rt = repo / "runtime.txt"
-        if rt.exists():
+        rt = _find_env_file(repo, "runtime.txt")
+        if rt is not None:
             ver = rt.read_text(errors="replace").strip()[:30]
             return SubMetricEvidence(
                 metric_id="python_version_declared", category="E", raw_score=100,
-                file_path="runtime.txt",
+                file_path=str(rt.relative_to(repo)),
                 deduction_reason=f"Runtime version declared: {ver}",
             )
+
+        # R: version recorded in renv.lock ("R": {"Version": "4.x.y"})
+        renv_lock = _find_env_file(repo, "renv.lock")
+        if renv_lock is not None:
+            try:
+                rver = json.loads(renv_lock.read_text(errors="replace")).get("R", {}).get("Version")
+            except Exception:
+                rver = None
+            if rver:
+                return SubMetricEvidence(
+                    metric_id="python_version_declared", category="E", raw_score=100,
+                    file_path=str(renv_lock.relative_to(repo)),
+                    deduction_reason=f"R version recorded in {renv_lock.relative_to(repo)}: {rver}",
+                )
+
+        # R: Depends: R (>= x.y) in DESCRIPTION
+        desc = repo / "DESCRIPTION"
+        if desc.is_file():
+            for n, v in _parse_description(desc).get("Depends", []):
+                if n == "R" and v:
+                    return SubMetricEvidence(
+                        metric_id="python_version_declared", category="E", raw_score=100,
+                        file_path="DESCRIPTION",
+                        deduction_reason=f"R version constraint in DESCRIPTION: R ({v})",
+                    )
 
         for fname in ["pyproject.toml", "setup.cfg", "setup.py"]:
             fp = repo / fname
@@ -421,7 +578,7 @@ class _SubMetricDetectors:
             metric_id="python_version_declared", category="E", raw_score=0,
             file_path=None,
             deduction_reason="No explicit Python/R version declaration found",
-            fix_suggestion="Add a .python-version file or python_requires in pyproject.toml.",
+            fix_suggestion="Add a .python-version file / python_requires (Python), or renv.lock / Depends: R (>= x.y) in DESCRIPTION (R).",
         )
 
     # =====================================================================
