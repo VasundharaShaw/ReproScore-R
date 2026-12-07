@@ -317,7 +317,27 @@ def load_notebook_durations(log_path=EXEC_LOG_PATH):
                 durations[os.path.basename(nb)] = float(dur)
     return durations
 
-def categorize_error_type(error_type: str) -> str:
+import re as _re
+
+# R (IRkernel) reports every runtime error under the generic name "ERROR"; the
+# useful information is in the message. Order matters: first match wins.
+_R_MESSAGE_RULES = [
+    ("DEPENDENCY_ERROR", r"there is no package called|package or namespace load failed|"
+                         r"could not find package|required but not available|"
+                         r"unable to load shared object|"
+                         r"namespace .* is imported by .* so cannot be unloaded"),
+    ("NETWORK_ERROR",    r"cannot open URL|could not resolve host|couldn't connect|"
+                         r"timeout was reached|HTTP status was|download.* failed"),
+    ("FILE_ERROR",       r"cannot open (the )?connection|cannot open file|no such file or directory|"
+                         r"cannot change working directory|permission denied"),
+    ("RESOURCE_ERROR",   r"cannot allocate (vector|memory)|timed out|timeout|reached elapsed time limit"),
+    ("CODE_ERROR",       r"could not find function|object .* not found|unexpected .* in|"
+                         r"argument .* is missing|unused argument|is not a function|"
+                         r"non-numeric argument|subscript out of bounds"),
+]
+
+
+def categorize_error_type(error_type: str, error_message: str = None) -> str:
     if not error_type:
         return "UNKNOWN_ERROR"
 
@@ -342,7 +362,16 @@ def categorize_error_type(error_type: str) -> str:
         "CalledProcessError": "EXECUTION_ENVIRONMENT_ERROR",
     }
 
-    return mapping.get(error_type, "OTHER_ERROR")
+    if error_type in mapping:
+        return mapping[error_type]
+
+    # R / IRkernel: classify by message
+    if error_type.upper() == "ERROR" and error_message:
+        for category, pattern in _R_MESSAGE_RULES:
+            if _re.search(pattern, error_message, _re.IGNORECASE):
+                return category
+
+    return "OTHER_ERROR"
 
 
 def extract_error_from_notebook(notebook):
@@ -483,7 +512,7 @@ def build_detailed_summary(diff, notebook, notebook_name, repo_id):
         error_message = first_error.get("error_message")
         error_message = sanitize_error_message(error_message)
         error_cell_index = first_error.get("cell_index")
-        error_category = categorize_error_type(error_type)
+        error_category = categorize_error_type(error_type, error_message)
 
         # Ensure correct status
         if execution_status != "FAIL":
