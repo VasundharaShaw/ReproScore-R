@@ -975,12 +975,17 @@ class _SubMetricDetectors:
         one_cmd_re = re.compile(
             r'(?:pip\s+install\s+-r\s+\S+|conda\s+env\s+create\s+-f\s+\S+'
             r'|make\s+(?:setup|install|env)\b|pixi\s+install\b|uv\s+sync\b'
-            r'|docker\s+build\b|bash\s+install\.sh|./install\.sh)',
+            r'|docker\s+build\b|bash\s+install\.sh|./install\.sh'
+            # R: restore a locked environment, or run an install script
+            r'|renv::restore\s*\(|Rscript\s+(?:\S+/)?install\w*\.R\b|R\s+CMD\s+INSTALL\b)',
             re.I
         )
         any_cmd_re = re.compile(
             r'pip\s+install|conda\s+install|poetry\s+install|pipenv\s+install'
-            r'|npm\s+install|python\s+setup\.py|renv::restore',
+            r'|npm\s+install|python\s+setup\.py|renv::restore'
+            # R: package installation
+            r'|install\.packages\s*\(|install_github\s*\(|install_deps\s*\('
+            r'|BiocManager::install|pak::pak\s*\(|devtools::install',
             re.I
         )
 
@@ -1045,7 +1050,8 @@ class _SubMetricDetectors:
                     deduction_reason="Code snippets found in README",
                 )
 
-        for dirname in ["examples", "example", "demos", "demo", "tutorials"]:
+        for dirname in ["examples", "example", "demos", "demo", "tutorials",
+                        "vignettes", "example-notebooks", "inst/examples"]:
             d = repo / dirname
             if d.is_dir() and any(d.iterdir()):
                 return SubMetricEvidence(
@@ -1065,11 +1071,42 @@ class _SubMetricDetectors:
     def docstring_coverage(repo: Path) -> SubMetricEvidence:
         py_files = [f for f in sorted(repo.glob("**/*.py"))
                     if not is_excluded_notebook(f)][:20]
+        # R: roxygen (#') comments in scripts; generated man/*.Rd also count.
+        r_files = [f for f in sorted(repo.glob("**/*.R"))
+                   if not is_excluded_notebook(f)
+                   and "renv/library" not in f.as_posix()
+                   and "/tests/" not in f.as_posix() and not f.as_posix().startswith("tests/")][:20]
+        if r_files:
+            roxy = [f for f in r_files if re.search(r"^\s*#'", f.read_text(errors="replace"), re.M)]
+            has_rd = any((repo / "man").glob("*.Rd")) if (repo / "man").is_dir() else False
+            py_docs = sum(
+                1 for pf in py_files
+                if re.search(r'^def\s+[^_]\w*\s*\([^)]*\)\s*:\s*\n\s*"""', pf.read_text(errors="replace"), re.M)
+            )
+            documented = len(roxy) + py_docs
+            total = len(r_files) + len(py_files)
+            score = min(documented / total, 1.0) * 100
+            if has_rd:
+                score = max(score, 70.0)
+            if documented == 0 and not has_rd:
+                return SubMetricEvidence(
+                    metric_id="docstring_coverage", category="D", raw_score=0,
+                    file_path=None,
+                    deduction_reason="No roxygen (#') documentation or man/*.Rd found in R scripts",
+                    fix_suggestion="Document public functions with roxygen comments (#' @param, #' @return).",
+                )
+            return SubMetricEvidence(
+                metric_id="docstring_coverage", category="D", raw_score=score,
+                file_path=str((roxy or r_files)[0].relative_to(repo)),
+                deduction_reason=(f"roxygen docs in {len(roxy)}/{len(r_files)} R files"
+                                  + (", man/*.Rd present" if has_rd else "")
+                                  + (f"; docstrings in {py_docs}/{len(py_files)} Python files" if py_files else "")),
+            )
         if not py_files:
             return SubMetricEvidence(
                 metric_id="docstring_coverage", category="D", raw_score=50,
                 file_path=None,
-                deduction_reason="No Python files found",
+                deduction_reason="No Python or R script files found",
             )
         docstring_re = re.compile(
             r'(?:^def\s+[^_]\w*\s*\([^)]*\)\s*:\s*\n\s*"""'
@@ -1156,7 +1193,9 @@ class _SubMetricDetectors:
     @staticmethod
     def execution_entry_point(repo: Path) -> SubMetricEvidence:
         for fname in ["run.sh", "run_all.sh", "start.sh", "execute.sh",
-                      "run.py", "main.py"]:
+                      "run.py", "main.py",
+                      # R: scripts / targets pipeline
+                      "run.R", "run_all.R", "main.R", "_targets.R"]:
             if (repo / fname).exists():
                 return SubMetricEvidence(
                     metric_id="execution_entry_point", category="D", raw_score=100,
@@ -1202,7 +1241,11 @@ class _SubMetricDetectors:
             if (repo / fname).exists():
                 found.append("LICENSE")
                 break
-        if (repo / "CITATION.cff").exists():
+        if "LICENSE" not in found and (repo / "DESCRIPTION").is_file() and re.search(
+            r'^Licen[sc]e:\s*\S', (repo / "DESCRIPTION").read_text(errors="replace"), re.M
+        ):
+            found.append("LICENSE")              # R: License field in DESCRIPTION
+        if (repo / "CITATION.cff").exists() or (repo / "inst" / "CITATION").is_file():
             found.append("CITATION.cff")
         if (repo / "codemeta.json").exists():
             found.append("codemeta.json")
