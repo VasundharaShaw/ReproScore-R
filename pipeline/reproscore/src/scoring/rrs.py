@@ -211,6 +211,132 @@ def _parse_description(fp: Path) -> Dict[str, List[Tuple[str, str]]]:
     return out
 
 
+# Base/recommended R packages that ship with R and never need declaring.
+_R_BASE_PKGS = {
+    "base", "stats", "utils", "methods", "graphics", "grDevices", "datasets",
+    "tools", "parallel", "compiler", "grid", "splines", "stats4", "tcltk",
+    "R",
+}
+_R_LIB_CALL = re.compile(
+    r'(?<![\w.])(?:library|require|requireNamespace|loadNamespace)\s*\(\s*'
+    r'["\']?([A-Za-z][A-Za-z0-9.]*)["\']?([^)\n]*)'
+)
+_R_NS_USE = re.compile(r'(?<![\w.])([A-Za-z][A-Za-z0-9.]*):::?(?=[A-Za-z.])')
+_R_SRC_GLOBS = ["**/*.R", "**/*.r", "**/*.Rmd", "**/*.qmd"]
+
+
+def _is_r_notebook(nb_path: Path) -> bool:
+    """True if an .ipynb declares an R kernel."""
+    try:
+        md = json.loads(nb_path.read_text(errors="replace")).get("metadata", {})
+    except Exception:
+        return False
+    ks = md.get("kernelspec", {}) or {}
+    li = md.get("language_info", {}) or {}
+    return (ks.get("language") or li.get("name") or "").lower() == "r" or ks.get("name") == "ir"
+
+
+def _strip_r_comments(text: str) -> str:
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+
+def _r_sources(repo: Path) -> List[Tuple[Path, str]]:
+    """(path, code text) for R scripts, Rmd/qmd and R-kernel notebooks (comments stripped)."""
+    out: List[Tuple[Path, str]] = []
+    seen = set()
+    for pat in _R_SRC_GLOBS:
+        for f in sorted(repo.glob(pat)):
+            posix = f.as_posix()
+            if f in seen or is_excluded_notebook(f) or "renv/library" in posix or "renv/staging" in posix:
+                continue
+            seen.add(f)
+            out.append((f, _strip_r_comments(f.read_text(errors="replace"))))
+            if len(out) >= 50:
+                break
+    n_nb = 0
+    for nb in sorted(repo.glob("**/*.ipynb")):
+        if is_excluded_notebook(nb) or not _is_r_notebook(nb):
+            continue
+        code_lines, _, _ = _nb_cells(nb)
+        out.append((nb, _strip_r_comments("\n".join(code_lines))))
+        n_nb += 1
+        if n_nb >= 30:
+            break
+    return out
+
+
+def _r_used_packages(sources: List[Tuple[Path, str]]) -> set:
+    used = set()
+    for _, text in sources:
+        for m in _R_LIB_CALL.finditer(text):
+            if "character.only" not in m.group(2):
+                used.add(m.group(1))
+        for m in _R_NS_USE.finditer(text):
+            used.add(m.group(1))
+    return {u for u in used if u not in _R_BASE_PKGS}
+
+
+def _r_declared_packages(repo: Path) -> set:
+    declared = set()
+    lock = _find_env_file(repo, "renv.lock")
+    if lock is not None:
+        try:
+            declared |= set((json.loads(lock.read_text(errors="replace")).get("Packages") or {}).keys())
+        except Exception:
+            pass
+    desc = repo / "DESCRIPTION"
+    if desc.is_file():
+        for items in _parse_description(desc).values():
+            declared |= {n for n, _ in items}
+        text = desc.read_text(errors="replace")
+        m = re.search(r'^Package:\s*([A-Za-z][A-Za-z0-9.]*)', text, re.M)
+        if m:                                   # a package may load itself
+            declared.add(m.group(1))
+        for rm in re.finditer(r'/([A-Za-z][A-Za-z0-9.]*)(?:@[^\s,]*)?\s*(?:,|$)',
+                              " ".join(re.findall(r'^Remotes:\s*(.*(?:\n[ \t].*)*)', text, re.M))):
+            declared.add(rm.group(1))
+    ns = repo / "NAMESPACE"
+    if ns.is_file():
+        declared |= set(re.findall(r'^import(?:From)?\(\s*"?([A-Za-z][A-Za-z0-9.]*)', ns.read_text(errors="replace"), re.M))
+    for name in ["install.R", "setup.R", "install_packages.R", "install_deps.R", "postBuild"]:
+        fp = _find_env_file(repo, name)
+        if fp is not None:
+            declared |= set(re.findall(r'["\']([A-Za-z][A-Za-z0-9.]*)["\']', fp.read_text(errors="replace")))
+    return declared
+
+
+def _r_import_resolvability(repo: Path) -> Optional["SubMetricEvidence"]:
+    """None when the repo has no R presence at all."""
+    sources = _r_sources(repo)
+    has_spec = _find_env_file(repo, "renv.lock") is not None or (repo / "DESCRIPTION").is_file()
+    if not sources and not has_spec:
+        return None
+    used = _r_used_packages(sources)
+    if not used:
+        return SubMetricEvidence(
+            metric_id="import_resolvability", category="C", raw_score=100,
+            file_path=None, deduction_reason="No third-party R packages detected",
+        )
+    declared = _r_declared_packages(repo)
+    if not declared:
+        return SubMetricEvidence(
+            metric_id="import_resolvability", category="C", raw_score=0,
+            file_path=None,
+            deduction_reason=f"{len(used)} R packages used but no renv.lock / DESCRIPTION / install.R found",
+            fix_suggestion="Run renv::init() and renv::snapshot(), or list packages in DESCRIPTION.",
+        )
+    undeclared = sorted(u for u in used if u not in declared)
+    score = max(0.0, (1.0 - len(undeclared) / len(used)) * 100)
+    example = ", ".join(undeclared[:5])
+    return SubMetricEvidence(
+        metric_id="import_resolvability", category="C", raw_score=score,
+        file_path=None,
+        deduction_reason=(f"{len(used) - len(undeclared)}/{len(used)} R packages declared"
+                          + (f"; undeclared: {example}" if undeclared else "")),
+        fix_suggestion=f"Add to DESCRIPTION / renv.lock: {example}" if undeclared else "",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sub-metric detectors — 26 atomic sub-metrics
 # ---------------------------------------------------------------------------
@@ -1162,6 +1288,24 @@ class _SubMetricDetectors:
 
     @staticmethod
     def import_resolvability(repo: Path) -> SubMetricEvidence:
+        """Python imports and/or R library()/pkg:: calls vs declared dependencies."""
+        py_ev = _SubMetricDetectors._import_resolvability_py(repo)
+        r_ev = _r_import_resolvability(repo)
+        if r_ev is None:
+            return py_ev
+        # Python side has nothing to judge (no imports / no spec): the R result stands.
+        if py_ev.deduction_reason.startswith(("No dependency specification", "No third-party imports")):
+            return r_ev
+        avg = (py_ev.raw_score + r_ev.raw_score) / 2
+        return SubMetricEvidence(
+            metric_id="import_resolvability", category="C", raw_score=avg,
+            file_path=None,
+            deduction_reason=f"Python: {py_ev.deduction_reason} | R: {r_ev.deduction_reason}",
+            fix_suggestion=" ".join(x for x in (py_ev.fix_suggestion, r_ev.fix_suggestion) if x),
+        )
+
+    @staticmethod
+    def _import_resolvability_py(repo: Path) -> SubMetricEvidence:
         import_re = re.compile(r'^\s*(?:import|from)\s+([a-zA-Z_][a-zA-Z0-9_]*)', re.M)
         pkg_name_re = re.compile(
             r'(?:^|[\s\-,\[\(])([a-zA-Z][a-zA-Z0-9_\-\.]{1,})\s*(?:[>=<!,\]\)]|$)', re.M
@@ -1305,16 +1449,23 @@ class _SubMetricDetectors:
             r'|except\s+Exception\s*(?:as\s+\w+\s*)?:\s*\n\s*(?:pass|\.\.\.)\b',
             re.M
         )
+        # R: try(..., silent = TRUE) and tryCatch(..., error = function(e) NULL / {})
+        r_mask_re = re.compile(
+            r'try\s*\([^\n]*silent\s*=\s*(?:TRUE|T)\b'
+            r'|error\s*=\s*function\s*\(\s*\w*\s*\)\s*(?:NULL\b|invisible\s*\(|\{\s*\})'
+        )
         py_files = [f for f in sorted(repo.glob("**/*.py"))
                     if not is_excluded_notebook(f)][:30]
+        r_files = [f for f in sorted(repo.glob("**/*.R")) + sorted(repo.glob("**/*.Rmd"))
+                   if not is_excluded_notebook(f) and "renv/library" not in f.as_posix()][:30]
         nb_files = [f for f in sorted(repo.glob("**/*.ipynb"))
                     if not is_excluded_notebook(f)][:20]
 
-        total_files = len(py_files) + len(nb_files)
+        total_files = len(py_files) + len(r_files) + len(nb_files)
         if total_files == 0:
             return SubMetricEvidence(
                 metric_id="silent_failure_masking", category="C", raw_score=100,
-                file_path=None, deduction_reason="No Python source files found",
+                file_path=None, deduction_reason="No Python/R source files found",
             )
 
         files_with_masking = 0
@@ -1324,9 +1475,15 @@ class _SubMetricDetectors:
                 files_with_masking += 1
                 if first_hit is None:
                     first_hit = str(f.relative_to(repo))
+        for f in r_files:
+            if r_mask_re.search(_strip_r_comments(f.read_text(errors="replace"))):
+                files_with_masking += 1
+                if first_hit is None:
+                    first_hit = str(f.relative_to(repo))
         for nb in nb_files:
             code_lines, _, _ = _nb_cells(nb)
-            if bare_except_re.search("\n".join(code_lines)):
+            code = "\n".join(code_lines)
+            if bare_except_re.search(code) or (_is_r_notebook(nb) and r_mask_re.search(_strip_r_comments(code))):
                 files_with_masking += 1
                 if first_hit is None:
                     first_hit = str(nb.relative_to(repo))
@@ -1342,7 +1499,7 @@ class _SubMetricDetectors:
             metric_id="silent_failure_masking", category="C", raw_score=score,
             file_path=first_hit,
             deduction_reason=f"Silent failure masking in {files_with_masking}/{total_files} files",
-            fix_suggestion="Replace bare except:pass with specific exception handling.",
+            fix_suggestion="Replace bare except:pass (Python) or try(silent=TRUE) / error=function(e) NULL (R) with specific error handling.",
         )
 
     # =====================================================================
@@ -1353,17 +1510,23 @@ class _SubMetricDetectors:
     def seed_management(repo: Path) -> Tuple[SubMetricEvidence, float]:
         rand_patterns = re.compile(
             r'(np\.random\.|torch\.rand|random\.randint|random\.seed'
-            r'|sklearn.*random_state|tf\.random\.|set\.seed\(|sample\()',
+            r'|sklearn.*random_state|tf\.random\.|set\.seed\(|sample\('
+            # R random number generators
+            r'|(?<![\w.])r(?:norm|unif|binom|pois|exp|gamma|beta|chisq|lnorm|weibull'
+            r'|geom|hyper|logis|cauchy|multinom|nbinom|t)\(|sample\.int\(|mvrnorm\()',
             re.I
         )
         seed_patterns = re.compile(
             r'(np\.random\.seed\(|torch\.manual_seed\(|tf\.random\.set_seed\('
-            r'|random\.seed\(|set\.seed\(|np\.seed\()',
+            r'|random\.seed\(|set\.seed\(|np\.seed\('
+            # R seeding variants
+            r'|with_seed\(|with_preserve_seed\(|torch_manual_seed\(|set_random_seed\()',
             re.I
         )
         py_r_files = [
             f for f in sorted(repo.glob("**/*.py")) + sorted(repo.glob("**/*.R"))
-            if not is_excluded_notebook(f)
+            + sorted(repo.glob("**/*.Rmd")) + sorted(repo.glob("**/*.qmd"))
+            if not is_excluded_notebook(f) and "renv/library" not in f.as_posix()
         ][:30]
         nb_files = [f for f in sorted(repo.glob("**/*.ipynb"))
                     if not is_excluded_notebook(f)][:20]
@@ -1371,7 +1534,7 @@ class _SubMetricDetectors:
         f_rand: List[str] = []
         f_seed: List[str] = []
         for pf in py_r_files + nb_files:
-            if pf.suffix in {".py", ".R"}:
+            if pf.suffix in {".py", ".R", ".Rmd", ".qmd"}:
                 raw = pf.read_text(errors="replace")
                 content = "\n".join(ln for ln in raw.splitlines()
                                     if not ln.strip().startswith("#"))
