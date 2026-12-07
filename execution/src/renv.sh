@@ -10,9 +10,13 @@
 #     only CHECKS for it; it never installs R itself.
 #   * The repo's own SCIENCE dependencies are restored from, in priority order:
 #       1. renv.lock           -> renv::restore()
-#       2. DESCRIPTION         -> remotes::install_deps()
-#       3. neither             -> scan the notebooks for library()/require()/pkg::
+#       2. DESCRIPTION and/or install.R (Binder style: DESCRIPTION deps first,
+#                                 then install.R)  -> remotes::install_deps(), Rscript install.R
+#       3. none of these       -> scan the notebooks for library()/require()/pkg::
 #                                 and install each package one by one (non-fatal)
+#     Each file is looked up in the repo root, then .binder/, then binder/.
+#     runtime.txt (r-<version>-<YYYY>-<MM>-<DD>) is read for the log (R version,
+#     package snapshot date).
 #
 # Scope (v1): R-kernel .ipynb notebooks only. .Rmd / .qmd / .R are not handled
 # here yet.
@@ -75,6 +79,27 @@ check_r_harness() {
 
 
 # -----------------------------------------------------------------------------
+# find_env_file <repo_dir> <name>
+# Echoes the first existing <repo_dir>/{,.binder/,binder/}<name> (Binder-style
+# repos keep their environment files in .binder/ or binder/).
+# -----------------------------------------------------------------------------
+find_env_file() {
+    local repo_dir="$1" name="$2" d
+    for d in "" ".binder/" "binder/"; do
+        if [ -f "$repo_dir/${d}${name}" ]; then
+            echo "$repo_dir/${d}${name}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Guard for scripts that call install.packages() without choosing a mirror:
+# non-interactive R would otherwise abort ("trying to use CRAN without setting a mirror").
+R_REPOS_GUARD='r <- getOption("repos"); if (is.null(r) || isTRUE(unname(r["CRAN"]) == "@CRAN@") || is.na(unname(r["CRAN"]))) options(repos = c(r[setdiff(names(r), "CRAN")], CRAN = "https://cloud.r-project.org"))'
+
+
+# -----------------------------------------------------------------------------
 # detect_r_version()
 # Informational only (R itself is injected, not installed here). Reports the
 # version the repo asks for, so a mismatch is visible in the log.
@@ -84,16 +109,32 @@ check_r_harness() {
 detect_r_version() {
     local repo_dir="$1" requested=""
 
-    if [ -f "$repo_dir/renv.lock" ]; then
-        requested=$(grep -m1 -A3 '"R"' "$repo_dir/renv.lock" \
+    local lock_file desc_file rt_file
+    lock_file=$(find_env_file "$repo_dir" renv.lock) || lock_file=""
+    desc_file=$(find_env_file "$repo_dir" DESCRIPTION) || desc_file=""
+    rt_file=$(find_env_file "$repo_dir" runtime.txt) || rt_file=""
+
+    if [ -n "$lock_file" ]; then
+        requested=$(grep -m1 -A3 '"R"' "$lock_file" \
             | grep -oE '"Version"[[:space:]]*:[[:space:]]*"[0-9.]+"' \
             | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
         [ -n "$requested" ] && log "[RENV] R version requested by renv.lock: $requested"
     fi
-    if [ -z "$requested" ] && [ -f "$repo_dir/DESCRIPTION" ]; then
-        requested=$(grep -oE 'R[[:space:]]*\(>=?[[:space:]]*[0-9.]+\)' "$repo_dir/DESCRIPTION" \
+    if [ -z "$requested" ] && [ -n "$desc_file" ]; then
+        requested=$(grep -oE 'R[[:space:]]*\(>=?[[:space:]]*[0-9.]+\)' "$desc_file" \
             | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
         [ -n "$requested" ] && log "[RENV] R version requested by DESCRIPTION: $requested"
+    fi
+    # Binder runtime.txt: r-<version>-<YYYY>-<MM>-<DD>  or  r-<YYYY>-<MM>-<DD>
+    if [ -z "$requested" ] && [ -n "$rt_file" ]; then
+        local rt snap
+        rt=$(head -n 1 "$rt_file" | tr -d '[:space:]')
+        snap=$(echo "$rt" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1)
+        requested=$(echo "$rt" | sed -nE 's/^r-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/p')
+        if [ -n "$requested" ] || [ -n "$snap" ]; then
+            log "[RENV] R version requested by runtime.txt: ${requested:-(not given)}${snap:+ (package snapshot date: $snap)}"
+            [ -z "$requested" ] && requested="(snapshot only)"
+        fi
     fi
     [ -z "$requested" ] && log "[RENV] No R version declared by repo."
 
@@ -199,9 +240,15 @@ setup_r_env() {
     log "[RENV] Package library: $REPO_R_LIB_DIR"
 
     # --- 3. Restore the repo's dependencies ---
-    if [ -f "$repo_dir/renv.lock" ]; then
-        log "[RENV] renv.lock found — running renv::restore()"
-        if ! (cd "$repo_dir" && Rscript -e 'renv::restore(prompt = FALSE)') >> "$LOG_FILE" 2>&1; then
+    local lock_file desc_file install_r
+    lock_file=$(find_env_file "$repo_dir" renv.lock) || lock_file=""
+    desc_file=$(find_env_file "$repo_dir" DESCRIPTION) || desc_file=""
+    install_r=$(find_env_file "$repo_dir" install.R) || install_r=""
+
+    if [ -n "$lock_file" ]; then
+        log "[RENV] renv.lock found (${lock_file#$repo_dir/}) — running renv::restore()"
+        if ! (cd "$repo_dir" && Rscript -e \
+            "$R_REPOS_GUARD; renv::restore(lockfile = commandArgs(TRUE)[1], prompt = FALSE)" "$lock_file") >> "$LOG_FILE" 2>&1; then
             log "[ERROR] [RENV] renv::restore() failed"
             ENV_ERROR_TYPE="RENV_RESTORE_FAIL"
             ENV_ERROR_MESSAGE="renv::restore() failed (see log)"
@@ -221,7 +268,7 @@ setup_r_env() {
             return 1
         fi
         # Sanity check: the lockfile lists packages, so the library must not be empty.
-        if grep -q '"Package"' "$repo_dir/renv.lock" && [ -z "$(ls -A "$renv_lib" 2>/dev/null)" ]; then
+        if grep -q '"Package"' "$lock_file" && [ -z "$(ls -A "$renv_lib" 2>/dev/null)" ]; then
             log "[ERROR] [RENV] renv::restore() reported success but the library is empty: $renv_lib"
             ENV_ERROR_TYPE="RENV_RESTORE_FAIL"
             ENV_ERROR_MESSAGE="renv::restore() produced an empty library"
@@ -229,17 +276,31 @@ setup_r_env() {
         fi
         export R_LIBS_USER="$renv_lib${HARNESS_R_LIBS:+:$HARNESS_R_LIBS}"
         log "[RENV] renv library in use: $renv_lib"
-    elif [ -f "$repo_dir/DESCRIPTION" ]; then
-        log "[RENV] DESCRIPTION found — running remotes::install_deps()"
-        if ! (cd "$repo_dir" && Rscript -e \
-            'remotes::install_deps(".", dependencies = TRUE, upgrade = "never")') >> "$LOG_FILE" 2>&1; then
-            log "[ERROR] [RENV] install_deps() failed"
-            ENV_ERROR_TYPE="DESCRIPTION_INSTALL_FAIL"
-            ENV_ERROR_MESSAGE="remotes::install_deps() failed (see log)"
-            return 1
+    elif [ -n "$desc_file" ] || [ -n "$install_r" ]; then
+        # Binder semantics: DESCRIPTION deps first, then install.R (if present).
+        if [ -n "$desc_file" ]; then
+            log "[RENV] DESCRIPTION found (${desc_file#$repo_dir/}) — running remotes::install_deps()"
+            if ! (cd "$repo_dir" && Rscript -e \
+                "$R_REPOS_GUARD; remotes::install_deps(dirname(commandArgs(TRUE)[1]), dependencies = TRUE, upgrade = 'never')" \
+                "$desc_file") >> "$LOG_FILE" 2>&1; then
+                log "[ERROR] [RENV] install_deps() failed"
+                ENV_ERROR_TYPE="DESCRIPTION_INSTALL_FAIL"
+                ENV_ERROR_MESSAGE="remotes::install_deps() failed (see log)"
+                return 1
+            fi
+        fi
+        if [ -n "$install_r" ]; then
+            log "[RENV] install.R found (${install_r#$repo_dir/}) — running it"
+            if ! (cd "$repo_dir" && Rscript -e \
+                "$R_REPOS_GUARD; source(commandArgs(TRUE)[1], echo = TRUE)" "$install_r") >> "$LOG_FILE" 2>&1; then
+                log "[ERROR] [RENV] install.R failed"
+                ENV_ERROR_TYPE="INSTALL_SCRIPT_FAIL"
+                ENV_ERROR_MESSAGE="install.R failed (see log)"
+                return 1
+            fi
         fi
     else
-        log "[RENV] No renv.lock or DESCRIPTION — falling back to notebook scan."
+        log "[RENV] No renv.lock, DESCRIPTION or install.R — falling back to notebook scan."
         install_packages_from_notebooks "$repo_dir"
     fi
 
