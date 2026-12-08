@@ -229,6 +229,45 @@ $(grep -ohE '[A-Za-z][A-Za-z0-9.]*::' "$full" | sed 's/:://')"
 
 
 # -----------------------------------------------------------------------------
+# install_binder_style() <repo_dir> <desc_file> <install_r>
+# Binder semantics: DESCRIPTION deps first, then install.R. Sets ENV_ERROR_*.
+# Binder's base image ships devtools, so it is installed here when install.R
+# uses it (harness-side, like remotes).
+# -----------------------------------------------------------------------------
+install_binder_style() {
+    local repo_dir="$1" desc_file="$2" install_r="$3"
+    if [ -n "$desc_file" ]; then
+        log "[RENV] DESCRIPTION found (${desc_file#$repo_dir/}) — running remotes::install_deps()"
+        if ! (cd "$repo_dir" && Rscript -e \
+            "source(Sys.getenv('R_REPOS_SETUP_FILE')); remotes::install_deps(dirname(commandArgs(TRUE)[1]), dependencies = TRUE, upgrade = 'never')" \
+            "$desc_file") >> "$LOG_FILE" 2>&1; then
+            log "[ERROR] [RENV] install_deps() failed"
+            ENV_ERROR_TYPE="DESCRIPTION_INSTALL_FAIL"
+            ENV_ERROR_MESSAGE="remotes::install_deps() failed (see log)"
+            return 1
+        fi
+    fi
+    if [ -n "$install_r" ]; then
+        log "[RENV] install.R found (${install_r#$repo_dir/}) — running it"
+        if grep -q 'devtools' "$install_r"; then
+            log "[RENV] install.R uses devtools — installing it first (Binder's base image provides it)."
+            (cd "$repo_dir" && Rscript -e \
+                "source(Sys.getenv('R_REPOS_SETUP_FILE')); if (!requireNamespace('devtools', quietly = TRUE)) install.packages('devtools')") >> "$LOG_FILE" 2>&1 \
+                || log "[WARN] [RENV] could not install devtools"
+        fi
+        if ! (cd "$repo_dir" && Rscript -e \
+            "source(Sys.getenv('R_REPOS_SETUP_FILE')); source(commandArgs(TRUE)[1], echo = TRUE)" "$install_r") >> "$LOG_FILE" 2>&1; then
+            log "[ERROR] [RENV] install.R failed"
+            ENV_ERROR_TYPE="INSTALL_SCRIPT_FAIL"
+            ENV_ERROR_MESSAGE="install.R failed (see log)"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+
+# -----------------------------------------------------------------------------
 # setup_r_env()
 # Prepares an isolated R library for the repo and restores its dependencies.
 # The library lives OUTSIDE the repo (RENV_PATHS_LIBRARY / R_LIBS_USER) so the
@@ -306,25 +345,15 @@ setup_r_env() {
         export R_LIBS_USER="$renv_lib${HARNESS_R_LIBS:+:$HARNESS_R_LIBS}"
         log "[RENV] renv library in use: $renv_lib"
     elif [ -n "$desc_file" ] || [ -n "$install_r" ]; then
-        # Binder semantics: DESCRIPTION deps first, then install.R (if present).
-        if [ -n "$desc_file" ]; then
-            log "[RENV] DESCRIPTION found (${desc_file#$repo_dir/}) — running remotes::install_deps()"
-            if ! (cd "$repo_dir" && Rscript -e \
-                "source(Sys.getenv('R_REPOS_SETUP_FILE')); remotes::install_deps(dirname(commandArgs(TRUE)[1]), dependencies = TRUE, upgrade = 'never')" \
-                "$desc_file") >> "$LOG_FILE" 2>&1; then
-                log "[ERROR] [RENV] install_deps() failed"
-                ENV_ERROR_TYPE="DESCRIPTION_INSTALL_FAIL"
-                ENV_ERROR_MESSAGE="remotes::install_deps() failed (see log)"
-                return 1
-            fi
-        fi
-        if [ -n "$install_r" ]; then
-            log "[RENV] install.R found (${install_r#$repo_dir/}) — running it"
-            if ! (cd "$repo_dir" && Rscript -e \
-                "source(Sys.getenv('R_REPOS_SETUP_FILE')); source(commandArgs(TRUE)[1], echo = TRUE)" "$install_r") >> "$LOG_FILE" 2>&1; then
-                log "[ERROR] [RENV] install.R failed"
-                ENV_ERROR_TYPE="INSTALL_SCRIPT_FAIL"
-                ENV_ERROR_MESSAGE="install.R failed (see log)"
+        if ! install_binder_style "$repo_dir" "$desc_file" "$install_r"; then
+            # An old snapshot often cannot be built by the current R (and Binder
+            # would have used the matching old R). Retry once with current CRAN.
+            if [ -n "${R_SNAPSHOT_DATE:-}" ]; then
+                log "[RENV] Install failed with the $R_SNAPSHOT_DATE snapshot; retrying with current CRAN."
+                unset R_SNAPSHOT_DATE R_SNAPSHOT_CODENAME
+                rm -rf "${REPO_R_LIB_DIR:?}"/* 2>/dev/null
+                install_binder_style "$repo_dir" "$desc_file" "$install_r" || return 1
+            else
                 return 1
             fi
         fi

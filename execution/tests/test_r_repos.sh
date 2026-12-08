@@ -50,4 +50,28 @@ out=$(detect "README.md=x\n");                              check "no runtime.tx
 out=$(R_USE_SNAPSHOT=0 detect "runtime.txt=r-4.1-2022-01-01\n"); check "R_USE_SNAPSHOT=0 disables"   "$(echo "$out" | grep -c '^date=none')" "1"
 out=$(detect "runtime.txt=r-4.1-2022-01-01\n");            check "version mismatch is warned"       "$(echo "$out" | grep -c 'WARNING: repo asks for R 4.1')" "1"
 
+# --- retry with current CRAN when the snapshot install fails; devtools on demand ---
+REAL_RSCRIPT=$(command -v Rscript)
+mkdir -p "$T/fakebin"
+cat > "$T/fakebin/Rscript" <<FEOF
+#!/bin/bash
+if [[ "\$*" == *"source(commandArgs"* && -n "\${R_SNAPSHOT_DATE:-}" ]]; then echo "simulated snapshot build failure"; exit 1; fi
+if [[ "\$*" == *"install.packages('devtools')"* ]]; then echo "DEVTOOLS-INSTALL-REQUESTED"; exit 0; fi
+exec "$REAL_RSCRIPT" "\$@"
+FEOF
+chmod +x "$T/fakebin/Rscript"
+retry_case() {  # retry_case <install.R body>
+    local d="$T/retry_$RANDOM"; mkdir -p "$d"; echo "r-4.1-2019-02-01" > "$d/runtime.txt"; printf '%s\n' "$1" > "$d/install.R"
+    ( log() { echo "$*"; }; LOG_FILE="$d/log.txt"; REPO_NAME=rt; R_LIB_BASE_DIR="$T/libs"
+      export PATH="$T/fakebin:$PATH"; source "$SRC/renv.sh"; check_r_harness() { return 0; }
+      setup_r_env "$d" > "$d/out.txt" 2>&1; echo "rc=$?" >> "$d/out.txt" )
+    cat "$d/out.txt" "$d/log.txt"
+}
+out=$(retry_case 'cat("hi\n")')
+check "snapshot failure -> retried, env ready" "$(echo "$out" | grep -c 'retrying with current CRAN')$(echo "$out" | grep -c '^rc=0')" "11"
+out=$(retry_case 'devtools::install_github("x/y")')
+check "devtools installed when used"          "$([ "$(echo "$out" | grep -c 'DEVTOOLS-INSTALL-REQUESTED')" -ge 1 ] && echo yes)" "yes"
+out=$(retry_case 'cat("no dev tools here\n")')
+check "devtools skipped when unused"          "$(echo "$out" | grep -c 'DEVTOOLS-INSTALL-REQUESTED')" "0"
+
 [ "$fails" -eq 0 ] && echo "ALL PASSED" || { echo "$fails FAILED"; exit 1; }
