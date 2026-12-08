@@ -84,4 +84,14 @@ check "devtools installed when used"          "$([ "$(echo "$out" | grep -c 'DEV
 out=$(retry_case 'cat("no dev tools here\n")')
 check "devtools skipped when unused"          "$(echo "$out" | grep -c 'DEVTOOLS-INSTALL-REQUESTED')" "0"
 
+# --- the chosen package repository is written to the log ---
+d="$T/replog"; mkdir -p "$d"; echo "r-4.1-2021-05-05" > "$d/runtime.txt"; echo 'cat("x\n")' > "$d/install.R"
+out=$( ( log() { echo "$*"; }; LOG_FILE="$d/log.txt"; REPO_NAME=rl; R_LIB_BASE_DIR="$T/libs"; export R_SNAPSHOT_BASE="$BASE"
+         source "$SRC/renv.sh"; check_r_harness() { return 0; }; setup_r_env "$d" ) 2>&1 )
+check "log shows snapshot repository"         "$(echo "$out" | grep -c "Package repository: $BASE/2021-05-05")" "1"
+d="$T/replog2"; mkdir -p "$d"; echo "r-4.1-2022-01-01" > "$d/runtime.txt"; echo 'cat("x\n")' > "$d/install.R"
+out=$( ( log() { echo "$*"; }; LOG_FILE="$d/log.txt"; REPO_NAME=rl2; R_LIB_BASE_DIR="$T/libs"; export R_SNAPSHOT_BASE="$BASE"
+         source "$SRC/renv.sh"; check_r_harness() { return 0; }; setup_r_env "$d" ) 2>&1 )
+check "log explains skipped source snapshot"  "$(echo "$out" | grep -c 'has no binary packages')" "1"
+
 [ "$fails" -eq 0 ] && echo "ALL PASSED" || { echo "$fails FAILED"; exit 1; }

@@ -306,6 +306,13 @@ setup_r_env() {
     export R_LIBS_USER="$REPO_R_LIB_DIR${HARNESS_R_LIBS:+:$HARNESS_R_LIBS}"   # repo lib first
     export RENV_CONFIG_PAK_ENABLED=FALSE
     log "[RENV] Package library: $REPO_R_LIB_DIR"
+    # Show which package repository installs will use (and whether a snapshot was
+    # accepted), because that decides binary vs. source installs and run time.
+    # Skipped for renv.lock repos: renv restores from the lockfile's own sources.
+    if ! find_env_file "$repo_dir" renv.lock >/dev/null; then
+        Rscript -e "source(Sys.getenv('R_REPOS_SETUP_FILE')); message('[RENV] Package repository: ', getOption('repos')[['CRAN']])" 2>&1 \
+            | grep '^\[RENV\]' | while IFS= read -r line; do log "$line"; done
+    fi
 
     # --- 3. Restore the repo's dependencies ---
     local lock_file desc_file install_r
