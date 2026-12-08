@@ -8,6 +8,10 @@ on:
         description: "GitHub repo URL to score (e.g. https://github.com/alecarones/broom)"
         required: true
 
+# The scored repo's install scripts run on this runner, so the token is read-only.
+permissions:
+  contents: read
+
 jobs:
   score:
     runs-on: ubuntu-latest
@@ -79,6 +83,10 @@ jobs:
           echo "Discovered R notebooks: $NBS"
 
       - name: Run execution pipeline (ROS evidence)
+        env:
+          # install_github()/remotes use this; without it they fall back to an
+          # expired bundled token on CI and fail with "401 Bad credentials".
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd execution
           printf '1\n%s\n%s\n\n\n' \
