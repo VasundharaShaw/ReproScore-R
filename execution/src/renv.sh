@@ -94,9 +94,10 @@ find_env_file() {
     return 1
 }
 
-# Guard for scripts that call install.packages() without choosing a mirror:
-# non-interactive R would otherwise abort ("trying to use CRAN without setting a mirror").
-R_REPOS_GUARD='r <- getOption("repos"); if (is.null(r) || isTRUE(unname(r["CRAN"]) == "@CRAN@") || is.na(unname(r["CRAN"]))) options(repos = c(r[setdiff(names(r), "CRAN")], CRAN = "https://cloud.r-project.org"))'
+# Repository setup (CRAN mirror guarantee + optional runtime.txt snapshot) lives
+# in r_repos.R and is sourced by every Rscript call that installs packages.
+R_REPOS_SETUP_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/r_repos.R"
+export R_REPOS_SETUP_FILE
 
 
 # -----------------------------------------------------------------------------
@@ -108,6 +109,7 @@ R_REPOS_GUARD='r <- getOption("repos"); if (is.null(r) || isTRUE(unname(r["CRAN"
 # -----------------------------------------------------------------------------
 detect_r_version() {
     local repo_dir="$1" requested=""
+    unset R_SNAPSHOT_DATE R_SNAPSHOT_CODENAME
 
     local lock_file desc_file rt_file
     lock_file=$(find_env_file "$repo_dir" renv.lock) || lock_file=""
@@ -126,19 +128,45 @@ detect_r_version() {
         [ -n "$requested" ] && log "[RENV] R version requested by DESCRIPTION: $requested"
     fi
     # Binder runtime.txt: r-<version>-<YYYY>-<MM>-<DD>  or  r-<YYYY>-<MM>-<DD>
-    if [ -z "$requested" ] && [ -n "$rt_file" ]; then
-        local rt snap
+    # The date selects a package snapshot (see r_repos.R); renv.lock pins its own
+    # versions, so the date is ignored when a lockfile exists.
+    if [ -n "$rt_file" ]; then
+        local rt snap rt_ver
         rt=$(head -n 1 "$rt_file" | tr -d '[:space:]')
         snap=$(echo "$rt" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1)
-        requested=$(echo "$rt" | sed -nE 's/^r-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/p')
-        if [ -n "$requested" ] || [ -n "$snap" ]; then
-            log "[RENV] R version requested by runtime.txt: ${requested:-(not given)}${snap:+ (package snapshot date: $snap)}"
-            [ -z "$requested" ] && requested="(snapshot only)"
+        rt_ver=$(echo "$rt" | sed -nE 's/^r-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/p')
+        if [ -n "$rt_ver" ] || [ -n "$snap" ]; then
+            log "[RENV] runtime.txt: R ${rt_ver:-(version not given)}${snap:+, package snapshot date $snap}"
+            if [ -z "$requested" ]; then
+                requested="${rt_ver:-(snapshot only)}"
+            fi
+            if [ -n "$snap" ] && [ -z "$lock_file" ] && [ "${R_USE_SNAPSHOT:-1}" = "1" ]; then
+                export R_SNAPSHOT_DATE="$snap"
+                if [ "$(uname -s)" = "Linux" ] && [ -r /etc/os-release ]; then
+                    R_SNAPSHOT_CODENAME=$(. /etc/os-release; echo "${VERSION_CODENAME:-}")
+                    export R_SNAPSHOT_CODENAME
+                fi
+                log "[RENV] Packages will be installed from the $snap snapshot."
+            elif [ -n "$snap" ] && [ -n "$lock_file" ]; then
+                log "[RENV] renv.lock pins package versions; snapshot date ignored."
+            elif [ -n "$snap" ]; then
+                log "[RENV] R_USE_SNAPSHOT=0; snapshot date ignored."
+            fi
         fi
     fi
     [ -z "$requested" ] && log "[RENV] No R version declared by repo."
 
-    log "[RENV] R version in use: $(Rscript -e 'cat(as.character(getRversion()))' 2>/dev/null)"
+    local in_use
+    in_use=$(Rscript -e 'cat(as.character(getRversion()))' 2>/dev/null)
+    log "[RENV] R version in use: $in_use"
+    # Mismatch warning on major.minor (patch differences are not worth reporting).
+    if echo "$requested" | grep -qE '^[0-9]+\.[0-9]+'; then
+        local want_mm have_mm
+        want_mm=$(echo "$requested" | grep -oE '^[0-9]+\.[0-9]+')
+        have_mm=$(echo "$in_use" | grep -oE '^[0-9]+\.[0-9]+')
+        [ -n "$have_mm" ] && [ "$want_mm" != "$have_mm" ] && \
+            log "[RENV] WARNING: repo asks for R $requested but R $in_use is injected."
+    fi
 }
 
 
@@ -182,9 +210,10 @@ $(grep -ohE '[A-Za-z][A-Za-z0-9.]*::' "$full" | sed 's/:://')"
     for p in $final; do
         log "[RENV] Installing: $p"
         if (cd "$repo_dir" && Rscript -e "
+            source(Sys.getenv('R_REPOS_SETUP_FILE'))
             p <- '$p'
             if (!requireNamespace(p, quietly = TRUE))
-              install.packages(p, repos = 'https://cloud.r-project.org', quiet = TRUE)
+              install.packages(p, quiet = TRUE)
             if (!requireNamespace(p, quietly = TRUE) &&
                 requireNamespace('BiocManager', quietly = TRUE))
               BiocManager::install(p, ask = FALSE, update = FALSE, quiet = TRUE)
@@ -248,7 +277,7 @@ setup_r_env() {
     if [ -n "$lock_file" ]; then
         log "[RENV] renv.lock found (${lock_file#$repo_dir/}) — running renv::restore()"
         if ! (cd "$repo_dir" && Rscript -e \
-            "$R_REPOS_GUARD; renv::restore(lockfile = commandArgs(TRUE)[1], prompt = FALSE)" "$lock_file") >> "$LOG_FILE" 2>&1; then
+            "source(Sys.getenv('R_REPOS_SETUP_FILE')); renv::restore(lockfile = commandArgs(TRUE)[1], prompt = FALSE)" "$lock_file") >> "$LOG_FILE" 2>&1; then
             log "[ERROR] [RENV] renv::restore() failed"
             ENV_ERROR_TYPE="RENV_RESTORE_FAIL"
             ENV_ERROR_MESSAGE="renv::restore() failed (see log)"
@@ -281,7 +310,7 @@ setup_r_env() {
         if [ -n "$desc_file" ]; then
             log "[RENV] DESCRIPTION found (${desc_file#$repo_dir/}) — running remotes::install_deps()"
             if ! (cd "$repo_dir" && Rscript -e \
-                "$R_REPOS_GUARD; remotes::install_deps(dirname(commandArgs(TRUE)[1]), dependencies = TRUE, upgrade = 'never')" \
+                "source(Sys.getenv('R_REPOS_SETUP_FILE')); remotes::install_deps(dirname(commandArgs(TRUE)[1]), dependencies = TRUE, upgrade = 'never')" \
                 "$desc_file") >> "$LOG_FILE" 2>&1; then
                 log "[ERROR] [RENV] install_deps() failed"
                 ENV_ERROR_TYPE="DESCRIPTION_INSTALL_FAIL"
@@ -292,7 +321,7 @@ setup_r_env() {
         if [ -n "$install_r" ]; then
             log "[RENV] install.R found (${install_r#$repo_dir/}) — running it"
             if ! (cd "$repo_dir" && Rscript -e \
-                "$R_REPOS_GUARD; source(commandArgs(TRUE)[1], echo = TRUE)" "$install_r") >> "$LOG_FILE" 2>&1; then
+                "source(Sys.getenv('R_REPOS_SETUP_FILE')); source(commandArgs(TRUE)[1], echo = TRUE)" "$install_r") >> "$LOG_FILE" 2>&1; then
                 log "[ERROR] [RENV] install.R failed"
                 ENV_ERROR_TYPE="INSTALL_SCRIPT_FAIL"
                 ENV_ERROR_MESSAGE="install.R failed (see log)"
@@ -407,6 +436,7 @@ run_in_r_env() {
 # cleanup_r_env() — remove the repo's package library.
 # -----------------------------------------------------------------------------
 cleanup_r_env() {
+    unset R_SNAPSHOT_DATE R_SNAPSHOT_CODENAME
     if [ -n "$REPO_R_LIB_DIR" ] && [ -d "$REPO_R_LIB_DIR" ]; then
         log "[RENV] Cleaning up library: $REPO_R_LIB_DIR"
         rm -rf "$REPO_R_LIB_DIR"
