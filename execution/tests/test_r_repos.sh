@@ -11,9 +11,15 @@ check() {  # check <name> <got> <want>
 }
 
 # --- fake mirror: <base>/<date>/src/contrib/PACKAGES and a linux-binary variant ---
-mk_index() { mkdir -p "$1/src/contrib"; printf 'Package: foo\nVersion: 1.0\n\n' > "$1/src/contrib/PACKAGES"; }
-mk_index "$T/mirror/2022-01-01"
-mk_index "$T/mirror/__linux__/noble/2023-03-03"
+mk_index() {  # mk_index <dir> [binary]
+    mkdir -p "$1/src/contrib"
+    printf 'Package: foo\nVersion: 1.0\n' > "$1/src/contrib/PACKAGES"
+    [ "$2" = binary ] && printf 'Built: R 4.4.0; x86_64-pc-linux-gnu; 2024-01-01 00:00:00 UTC; unix\n' >> "$1/src/contrib/PACKAGES"
+    printf '\n' >> "$1/src/contrib/PACKAGES"
+}
+mk_index "$T/mirror/2022-01-01"                          # source-only snapshot
+mk_index "$T/mirror/2021-05-05" binary
+mk_index "$T/mirror/__linux__/noble/2023-03-03" binary
 mk_index "$T/mirror/2023-03-03"
 BASE="file://$T/mirror"
 cran_after() {  # cran_after [VAR=val ...] -> prints repos["CRAN"] chosen by r_repos.R
@@ -22,9 +28,13 @@ cran_after() {  # cran_after [VAR=val ...] -> prints repos["CRAN"] chosen by r_r
 }
 
 check "no snapshot -> default mirror"        "$(cran_after R_X=1)" "https://cloud.r-project.org"
-check "snapshot found"                        "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2022-01-01)" "$BASE/2022-01-01"
+check "binary snapshot found"                 "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2021-05-05)" "$BASE/2021-05-05"
+check "source-only snapshot skipped"          "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2022-01-01)" "https://cloud.r-project.org"
+check "source-only allowed when opted in"     "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2022-01-01 R_SNAPSHOT_ALLOW_SOURCE=1)" "$BASE/2022-01-01"
+msg=$(env R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2022-01-01 R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e 'source(Sys.getenv("R_REPOS_SETUP_FILE"))' 2>&1)
+check "source-only skip says why"             "$(echo "$msg" | grep -c 'no binary packages')" "1"
 check "linux binary url preferred"            "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2023-03-03 R_SNAPSHOT_CODENAME=noble)" "$BASE/__linux__/noble/2023-03-03"
-check "codename without binaries -> plain"    "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2022-01-01 R_SNAPSHOT_CODENAME=noble)" "$BASE/2022-01-01"
+check "codename without binaries -> plain"    "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=2021-05-05 R_SNAPSHOT_CODENAME=noble)" "$BASE/2021-05-05"
 check "missing snapshot -> default mirror"    "$(cran_after R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=1999-01-01)" "https://cloud.r-project.org"
 msg=$(env R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_DATE=1999-01-01 R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e 'source(Sys.getenv("R_REPOS_SETUP_FILE"))' 2>&1)
 check "missing snapshot says so"              "$(echo "$msg" | grep -c 'is not available')" "1"
