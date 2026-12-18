@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   score:
-    runs-on: ubuntu-latest
+    # Pinned: Posit Package Manager serves prebuilt R packages for Ubuntu LTS releases;
+    # ubuntu-latest has moved to a release without them, so every package was compiled.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout ReproScore-R
