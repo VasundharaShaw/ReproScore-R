@@ -71,12 +71,22 @@ local({
   # compiled - minutes per run). Skipped if the repo list already points at a
   # package manager, or when R_BINARY_LATEST=0.
   cur <- unname(repos["CRAN"])
-  if (is.null(chosen) && nzchar(codename) && !identical(Sys.getenv("R_BINARY_LATEST"), "0") &&
+  if (is.null(chosen) && !identical(Sys.getenv("R_BINARY_LATEST"), "0") &&
       !grepl("packagemanager|p3m\\.dev", cur)) {
-    u <- sprintf("%s/__linux__/%s/latest", base, codename)
-    if (identical(probe(u), "binary")) {
-      chosen <- u
-      message("[RENV] Using current binary packages: ", u)
+    if (!nzchar(codename)) {
+      message("[RENV] Current binary packages not used: Linux codename unknown (using ", cur, ").")
+    } else {
+      # A /__linux__/<codename>/ URL serves prebuilt packages where it has them
+      # and sources otherwise, so any readable index is an improvement over a
+      # source-only mirror; its "Built" field is not required here.
+      u <- sprintf("%s/__linux__/%s/latest", base, codename)
+      st <- probe(u)
+      if (st != "none") {
+        chosen <- u
+        message("[RENV] Using current binary packages: ", u)
+      } else {
+        message("[RENV] Current binary packages not used: ", u, " is not readable (using ", cur, ").")
+      }
     }
   }
   if (!is.null(chosen)) repos["CRAN"] <- chosen
