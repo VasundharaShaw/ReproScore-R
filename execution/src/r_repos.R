@@ -14,47 +14,71 @@
 #   R_SNAPSHOT_CODENAME  Linux distro codename for binary packages
 #   R_SNAPSHOT_BASE      mirror root (default https://packagemanager.posit.co/cran)
 #   R_SNAPSHOT_ALLOW_SOURCE  1 = also accept snapshots that only offer source packages
+#   R_BINARY_LATEST      0 = do not switch to the package manager's current Linux binaries
 local({
   repos <- getOption("repos")
   cran <- if (is.null(repos)) NA_character_ else unname(repos["CRAN"])
   if (is.na(cran) || identical(cran, "@CRAN@"))
     repos <- c(repos[setdiff(names(repos), "CRAN")], CRAN = "https://cloud.r-project.org")
 
+  base <- sub("/+$", "", Sys.getenv("R_SNAPSHOT_BASE", "https://packagemanager.posit.co/cran"))
+  codename <- Sys.getenv("R_SNAPSHOT_CODENAME")
+  if (!nzchar(codename) && Sys.info()[["sysname"]] == "Linux" && file.exists("/etc/os-release")) {
+    osr <- readLines("/etc/os-release", warn = FALSE)
+    m <- sub("^VERSION_CODENAME=", "", grep("^VERSION_CODENAME=", osr, value = TRUE))
+    if (length(m) == 1) codename <- gsub("[\"' ]", "", m)
+  }
+  # The package manager serves binaries only to clients that identify as R.
+  options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(),
+    paste(getRversion(), R.version$platform, R.version$arch, R.version$os)))
+  # "binary" if the index lists prebuilt packages (a "Built" field), "source" if
+  # it only lists source packages, "none" if it cannot be read.
+  probe <- function(u) tryCatch({
+    ap <- available.packages(contriburl = contrib.url(u, type = "source"), fields = "Built")
+    if (nrow(ap) == 0) "none" else if (any(!is.na(ap[, "Built"]))) "binary" else "source"
+  }, error = function(e) "none", warning = function(w) "none")
+
+  chosen <- NULL
   date <- Sys.getenv("R_SNAPSHOT_DATE")
   if (nzchar(date)) {
-    base <- sub("/+$", "", Sys.getenv("R_SNAPSHOT_BASE", "https://packagemanager.posit.co/cran"))
-    codename <- Sys.getenv("R_SNAPSHOT_CODENAME")
     candidates <- c(
       if (nzchar(codename)) sprintf("%s/__linux__/%s/%s", base, codename, date),
       sprintf("%s/%s", base, date)
     )
-    # The package manager serves binaries only to clients that identify as R.
-    options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(),
-      paste(getRversion(), R.version$platform, R.version$arch, R.version$os)))
     # Old snapshots of packages that must be compiled rarely build with the
     # current R (and take very long), so by default a snapshot is used only if
-    # its index lists binary builds (a "Built" field). R_SNAPSHOT_ALLOW_SOURCE=1
-    # accepts source-only snapshots as well.
+    # its index lists binary builds. R_SNAPSHOT_ALLOW_SOURCE=1 accepts
+    # source-only snapshots as well.
     allow_source <- identical(Sys.getenv("R_SNAPSHOT_ALLOW_SOURCE"), "1")
-    chosen <- NULL
     skipped_source <- FALSE
     for (u in candidates) {
-      st <- tryCatch({
-        ap <- available.packages(contriburl = contrib.url(u, type = "source"), fields = "Built")
-        if (nrow(ap) == 0) "none" else if (any(!is.na(ap[, "Built"]))) "binary" else "source"
-      }, error = function(e) "none", warning = function(w) "none")
+      st <- probe(u)
       if (st == "binary" || (st == "source" && allow_source)) { chosen <- u; break }
       if (st == "source") skipped_source <- TRUE
     }
     if (is.null(chosen)) {
       if (skipped_source)
-        message("[RENV] Package snapshot ", date, " has no binary packages (they would be compiled from source); using the default CRAN.")
+        message("[RENV] Package snapshot ", date, " has no binary packages (they would be compiled from source); using current packages.")
       else
-        message("[RENV] Package snapshot ", date, " is not available; using the default CRAN.")
+        message("[RENV] Package snapshot ", date, " is not available; using current packages.")
     } else {
-      repos["CRAN"] <- chosen
       message("[RENV] Package snapshot: ", chosen)
     }
   }
+
+  # No snapshot in use: on Linux, prefer the package manager's current binaries
+  # over the default CRAN mirror, which serves sources (every package would be
+  # compiled - minutes per run). Skipped if the repo list already points at a
+  # package manager, or when R_BINARY_LATEST=0.
+  cur <- unname(repos["CRAN"])
+  if (is.null(chosen) && nzchar(codename) && !identical(Sys.getenv("R_BINARY_LATEST"), "0") &&
+      !grepl("packagemanager|p3m\\.dev", cur)) {
+    u <- sprintf("%s/__linux__/%s/latest", base, codename)
+    if (identical(probe(u), "binary")) {
+      chosen <- u
+      message("[RENV] Using current binary packages: ", u)
+    }
+  }
+  if (!is.null(chosen)) repos["CRAN"] <- chosen
   options(repos = repos)
 })

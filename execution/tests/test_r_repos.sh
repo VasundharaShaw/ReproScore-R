@@ -23,7 +23,7 @@ mk_index "$T/mirror/__linux__/noble/2023-03-03" binary
 mk_index "$T/mirror/2023-03-03"
 BASE="file://$T/mirror"
 cran_after() {  # cran_after [VAR=val ...] -> prints repos["CRAN"] chosen by r_repos.R
-    env "$@" R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e \
+    env R_BINARY_LATEST=0 "$@" R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e \
       'source(Sys.getenv("R_REPOS_SETUP_FILE")); cat(unname(getOption("repos")["CRAN"]))' 2>/dev/null
 }
 
@@ -43,6 +43,18 @@ got=$(env R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e 'options(repo
 check "keeps other repos when CRAN missing"   "$got" "BioCsoft,CRAN"
 got=$(env R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e 'options(repos = c(CRAN = "https://my.mirror")); source(Sys.getenv("R_REPOS_SETUP_FILE")); cat(unname(getOption("repos")["CRAN"]))' 2>/dev/null)
 check "keeps a user-chosen CRAN"              "$got" "https://my.mirror"
+
+# --- current Linux binaries are used when no snapshot applies ---
+mk_index "$T/mirror/__linux__/noble/latest" binary
+lat() { env R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_CODENAME=noble "$@" R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e \
+  'source(Sys.getenv("R_REPOS_SETUP_FILE")); cat(unname(getOption("repos")["CRAN"]))' 2>/dev/null; }
+check "no snapshot -> latest binaries"        "$(lat R_X=1)" "$BASE/__linux__/noble/latest"
+check "source-only snapshot -> latest binaries" "$(lat R_SNAPSHOT_DATE=2022-01-01)" "$BASE/__linux__/noble/latest"
+check "R_BINARY_LATEST=0 keeps default"       "$(lat R_BINARY_LATEST=0)" "https://cloud.r-project.org"
+got=$(env R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_CODENAME=noble R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e 'options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/2024-01-01")); source(Sys.getenv("R_REPOS_SETUP_FILE")); cat(unname(getOption("repos")["CRAN"]))' 2>/dev/null)
+check "existing package-manager repo kept"    "$got" "https://packagemanager.posit.co/cran/__linux__/noble/2024-01-01"
+got=$(env R_SNAPSHOT_BASE=$BASE R_SNAPSHOT_CODENAME=jammy R_REPOS_SETUP_FILE="$SRC/r_repos.R" Rscript --vanilla -e 'source(Sys.getenv("R_REPOS_SETUP_FILE")); cat(unname(getOption("repos")["CRAN"]))' 2>/dev/null)
+check "no binaries for this distro -> default" "$got" "https://cloud.r-project.org"
 
 # --- renv.sh: runtime.txt handling (sourcing renv.sh needs log() and a few vars) ---
 detect() {  # detect <repo-layout-spec...>  -> prints "date|log-lines-matching"
