@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>ReproScore</title>
+<title>ReproScore-R</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <style>
@@ -88,7 +88,7 @@
   <a href="#usage">Usage</a>
   <a href="#analysis">Analysis</a>
   <div class="spacer"></div>
-  <a class="gh-btn" href="https://github.com/VasundharaShaw/ReproScore-Any" target="_blank">
+  <a class="gh-btn" href="https://github.com/VasundharaShaw/ReproScore-R" target="_blank">
     <svg height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
     GitHub
   </a>
@@ -96,16 +96,16 @@
 
 <div class="hero">
   <div class="badges">
-    <span class="badge blue">Python 3.10+</span>
+    <span class="badge blue">R</span>
     <span class="badge green">GPL-3.0</span>
     <span class="badge">NFDI JupyterHub</span>
     <span class="badge">Field-Agnostic</span>
   </div>
-  <h1>Score Any GitHub Repository for<br><em>Notebook Reproducibility</em></h1>
-  <p>An automated pipeline that clones any GitHub repository, executes its Jupyter notebooks in isolated environments, and scores reproducibility using the ReproScore framework (RRS, ROS, RCS).</p>
+  <h1>Score Any GitHub Repository for<br><em>R Notebook Reproducibility</em></h1>
+  <p>An automated pipeline that clones any GitHub repository, executes its R notebooks (.ipynb with an R kernel, .Rmd, .qmd) in isolated package libraries, and scores reproducibility using the ReproScore framework (RRS, ROS, RCS).</p>
   <div class="hero-btns">
     <a href="#dashboard" class="btn btn-primary">View Dashboard</a>
-    <a href="https://github.com/VasundharaShaw/ReproScore-Any" class="btn btn-outline" target="_blank">View on GitHub</a>
+    <a href="https://github.com/VasundharaShaw/ReproScore-R" class="btn btn-outline" target="_blank">View on GitHub</a>
   </div>
 </div>
 
@@ -125,10 +125,10 @@
     <div class="step"><div class="num">STEP 01</div><h3>Input Repository</h3><p>Provide any public GitHub repository URL — from any research field.</p></div>
     <div class="step"><div class="num">STEP 02</div><h3>Clone Repo</h3><p>Clone the repository with shallow depth for efficiency.</p></div>
     <div class="step"><div class="num">STEP 03</div><h3>Score (RRS)</h3><p>Static analysis across 5 categories: Environment, Data, Documentation, Portability, Signals.</p></div>
-    <div class="step"><div class="num">STEP 04</div><h3>Detect Python</h3><p>Detect required Python version from runtime.txt, .python-version, or setup files.</p></div>
-    <div class="step"><div class="num">STEP 05</div><h3>Isolate Environment</h3><p>Create a per-repo pyenv + venv with all declared dependencies installed.</p></div>
-    <div class="step"><div class="num">STEP 06</div><h3>Execute Notebooks</h3><p>Run all notebooks via nbconvert, capturing outputs and errors per cell.</p></div>
-    <div class="step"><div class="num">STEP 07</div><h3>Compare Outputs</h3><p>Diff original vs re-executed notebook outputs at the cell level.</p></div>
+    <div class="step"><div class="num">STEP 04</div><h3>Detect R Environment</h3><p>Read renv.lock, DESCRIPTION, install.R and runtime.txt (root, .binder/, binder/).</p></div>
+    <div class="step"><div class="num">STEP 05</div><h3>Isolate Environment</h3><p>Create a per-repo R package library with the declared dependencies installed.</p></div>
+    <div class="step"><div class="num">STEP 06</div><h3>Execute Notebooks</h3><p>Run all R notebooks in an R kernel (.Rmd/.qmd twice), capturing outputs and errors per cell.</p></div>
+    <div class="step"><div class="num">STEP 07</div><h3>Compare Outputs</h3><p>Diff stored vs re-executed outputs at the cell level (.Rmd/.qmd: run 1 vs run 2).</p></div>
     <div class="step"><div class="num">STEP 08</div><h3>Score (ROS/RCS)</h3><p>Compute Reproducibility Outcome Score and Composite Score from execution evidence.</p></div>
   </div>
 </section>
@@ -138,6 +138,7 @@
 <section id="dashboard">
   <h2>Results Dashboard</h2>
   <p class="sub">Live data from the latest pipeline runs — updated on each push</p>
+  <p class="sub" style="color:#d29922">Note: the tables and charts below still show results from ReproScore-Any (Python repositories). They will be replaced by R results.</p>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scores')">Scores</button>
     <button class="tab" onclick="switchTab('executions')">Notebook Executions</button>
@@ -161,22 +162,14 @@
 
 <section id="usage">
   <h2>Running the Pipeline</h2>
-  <p class="sub">Works on any machine with Python 3.10+ and pyenv</p>
-  <pre><code><span class="cmd-comment"># 1. Clone the repo</span>
-git clone https://github.com/VasundharaShaw/ReproScore-Any
-cd ReproScore-Any
+  <p class="sub">On GitHub (no installation), or locally with R, Jupyter + IRkernel, renv and jupytext</p>
+  <pre><code><span class="cmd-comment"># On GitHub: Actions -> Score Repository -> Run workflow, then paste a repository URL</span>
 
-<span class="cmd-comment"># 2. (Optional) Set GitHub token for higher API rate limits</span>
-<span class="cmd-key">export</span> GITHUB_API_TOKEN=your_token_here
-
-<span class="cmd-comment"># 3. Check environment</span>
-python3 -m pipeline setup
-
-<span class="cmd-comment"># 4. Score a repository interactively</span>
-python3 -m pipeline run --interactive
-
-<span class="cmd-comment"># 5. Or score multiple repos from the DB</span>
-python3 -m pipeline run --count 5</code></pre>
+<span class="cmd-comment"># Locally</span>
+git clone https://github.com/VasundharaShaw/ReproScore-R
+cd ReproScore-R/execution
+bash run.sh   <span class="cmd-comment"># prompts for a repository URL</span>
+</code></pre>
 </section>
 
 <hr class="divider"/>
@@ -184,7 +177,7 @@ python3 -m pipeline run --count 5</code></pre>
 <section id="scorer">
   <h2>Try It Live</h2>
   <p class="sub">Score any GitHub repository directly in your browser</p>
-  <iframe src="https://astroradar-reproscore-any.hf.space" width="100%" height="800" style="border:1px solid #30363d;border-radius:10px;" frameborder="0"></iframe>
+  <iframe src="https://astroradar-reproscore-r.hf.space" width="100%" height="800" style="border:1px solid #30363d;border-radius:10px;" frameborder="0"></iframe>
 </section>
 
 <hr class="divider"/>
@@ -193,10 +186,10 @@ python3 -m pipeline run --count 5</code></pre>
   <h2>Analysis Notebook</h2>
   <p class="sub">Explore reproducibility results across all scored repositories</p>
   <div style="display:flex;gap:1rem;flex-wrap:wrap;margin-bottom:2rem">
-    <a href="https://colab.research.google.com/github/VasundharaShaw/ReproScore-Any/blob/main/analysis/reproscore_analysis.ipynb" target="_blank" style="display:flex;align-items:center;gap:0.5rem;background:#F9AB00;color:#000;padding:0.65rem 1.4rem;border-radius:8px;font-weight:700;text-decoration:none">&#9654; Open in Google Colab</a>
-    <a href="https://github.com/VasundharaShaw/ReproScore-Any/blob/main/analysis/reproscore_analysis.ipynb" target="_blank" style="display:flex;align-items:center;gap:0.5rem;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:0.65rem 1.4rem;border-radius:8px;font-weight:700;text-decoration:none">&#128211; View on GitHub</a>
+    <a href="https://colab.research.google.com/github/VasundharaShaw/ReproScore-Any/blob/main/analysis/analyse_reporesults.ipynb" target="_blank" style="display:flex;align-items:center;gap:0.5rem;background:#F9AB00;color:#000;padding:0.65rem 1.4rem;border-radius:8px;font-weight:700;text-decoration:none">&#9654; Open in Google Colab</a>
+    <a href="https://github.com/VasundharaShaw/ReproScore-R/blob/main/analysis/analyse_reporesults.ipynb" target="_blank" style="display:flex;align-items:center;gap:0.5rem;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:0.65rem 1.4rem;border-radius:8px;font-weight:700;text-decoration:none">&#128211; View on GitHub</a>
   </div>
-  <p style="color:var(--muted);font-size:0.9rem">The notebook covers score distributions, execution results, reproducibility metrics, and error analysis. To run with your own data, point it at your local <code>output/db/db.sqlite</code>.</p>
+  <p style="color:var(--muted);font-size:0.9rem">The notebook covers score distributions, execution results, reproducibility metrics, and error analysis. To run with your own data, point it at your local <code>execution/output/db/db.sqlite</code>.</p>
 </section>
 
 <footer>
@@ -204,7 +197,7 @@ python3 -m pipeline run --count 5</code></pre>
     Built by <a href="mailto:vasundhara.shaw@fiz-karlsruhe.de">Vasundhara Shaw</a> (FIZ-Karlsruhe) &amp;
     <a href="mailto:sheeba.samuel@informatik.tu-chemnitz.de">Sheeba Samuel</a> (TU Chemnitz) ·
     Supported by <strong>Jupyter4NFDI</strong> (DFG 567156310) ·
-    <a href="https://github.com/VasundharaShaw/ReproScore-Any" target="_blank">GitHub</a>
+    <a href="https://github.com/VasundharaShaw/ReproScore-R" target="_blank">GitHub</a>
   </p>
 </footer>
 

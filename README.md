@@ -1,28 +1,44 @@
-# ReproScore-Any
+# ReproScore-R
 
-[![Live Scorer](https://img.shields.io/badge/Live%20Scorer-Hugging%20Face-yellow)](https://huggingface.co/spaces/AstroRadar/reproscore-any)
-[![Website](https://img.shields.io/badge/Website-GitHub%20Pages-blue)](https://vasundharashaw.github.io/ReproScore-Any/)
+[![Live Scorer](https://img.shields.io/badge/Live%20Scorer-Hugging%20Face-yellow)](https://huggingface.co/spaces/AstroRadar/reproscore-r)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
-**A field-agnostic pipeline for measuring the computational reproducibility of Jupyter notebooks in any research repository.**
+**A pipeline for measuring the computational reproducibility of R notebooks (`.ipynb` with an R kernel, `.Rmd`, `.qmd`) in any research repository on GitHub.**
 
-🌐 **Website:** https://vasundharashaw.github.io/ReproScore-Any/
-🚀 **Live scorer:** https://huggingface.co/spaces/AstroRadar/reproscore-any
+🚀 **Live scorer:** https://huggingface.co/spaces/AstroRadar/reproscore-r
+
+ReproScore-R is the R-language sibling of [ReproScore-Any](https://github.com/VasundharaShaw/ReproScore-Any) (Python/Jupyter). Same scoring framework, same database, same two-tier design; the environment handling, notebook discovery and static checks understand R.
 
 ---
 
 ## What it does
 
-Give it a GitHub repository URL. ReproScore-Any will:
+Give it a GitHub repository URL. ReproScore-R will:
 
 1. **Clone** the repository
-2. **Build** an isolated environment from whatever dependency declaration it finds (`requirements.txt`, `environment.yml`, `setup.py`, `pyproject.toml`)
-3. **Discover** every `.ipynb` in the repo
-4. **Execute** each notebook end-to-end and capture per-cell outcomes and error types
-5. **Score** the repository against a reproducibility rubric
-6. **Record** everything to a SQLite database for downstream analysis
+2. **Discover** its R notebooks: `.ipynb` files with an R kernel, and `.Rmd` / `.qmd` documents that contain R chunks
+3. **Build** an isolated package library from whatever the repository declares, in this order: `renv.lock` → `DESCRIPTION` and/or `install.R` (Binder style) → a scan of the notebooks for `library()` / `pkg::fn` calls. Files are looked up in the repo root, `.binder/` and `binder/`. A `runtime.txt` date selects a package snapshot where prebuilt binaries exist (see below)
+4. **Execute** each notebook end-to-end in an R kernel and capture per-cell outcomes and error types
+5. **Compare** the re-run with the outputs stored in the notebook. `.Rmd` / `.qmd` have no stored outputs, so they are executed twice and the two runs are compared
+6. **Score** the repository against the reproducibility rubric (RRS static, ROS execution, RCS composite)
+7. **Record** everything to a SQLite database for downstream analysis
 
-It makes no assumptions about the research field. There is no dependency on any discipline-specific literature database, metadata service, or domain library.
+"Inject the harness, not the science": R, Jupyter, IRkernel, renv, remotes, rmarkdown and knitr come from the runner. The repository's own packages come from the repository's own declarations.
+
+### Notebook kinds
+
+| Kind | Found by | How it is executed | Determinism (Δ) compares |
+| --- | --- | --- | --- |
+| `.ipynb` | Kernelspec language `r`, kernel name `ir` | `jupyter nbconvert --execute` in the `ir` kernel | the re-run vs. the outputs stored in the notebook |
+| `.Rmd`, `.qmd` | At least one R code chunk (`` ```{r} ``) | converted with jupytext, then executed in the `ir` kernel **twice** | run 1 vs. run 2 |
+
+Documents are executed as notebooks, so knitr-only features are not reproduced: inline `` `r ...` `` code, `params:` in the YAML header, `child` documents and chunk caching. A document that depends on them can fail here although it knits fine.
+
+### Repositories that declare a `runtime.txt`
+
+A Binder `runtime.txt` such as `r-4.1-2022-01-01` names a date. If the Posit Package Manager has **prebuilt binaries** for that date, packages are installed from that snapshot. Older snapshots only offer source packages that usually no longer build with the current R, so they are skipped and current packages are used; the log says which. A repository with an `renv.lock` pins its own versions and ignores the date. The R version itself is the runner's R; a mismatch with the requested version is logged as a warning.
+
+Environment variables: `R_USE_SNAPSHOT=0` ignores `runtime.txt` dates; `R_SNAPSHOT_ALLOW_SOURCE=1` accepts source-only snapshots; `R_BINARY_LATEST=0` keeps the default CRAN mirror on Linux.
 
 ---
 
@@ -44,15 +60,15 @@ The status column is not a formality. In the published evaluation, RRS is the pr
 
 ### RRS — Reproducibility Readiness Score
 
-Computed from the repository's files alone. No code is run. 26 sub-metrics are grouped into five categories:
+Computed from the repository's files alone. No code is run. 26 sub-metrics are grouped into five categories. For R repositories the checks read R's own conventions (`renv.lock`, `DESCRIPTION`, `install.R`, `library()` calls, `set.seed()`, roxygen comments, `CITATION.cff`, …):
 
 | Symbol | DB column | Category | Weight | τ | k | What it looks for |
 | --- | --- | --- | --- | --- | --- | --- |
-| **E** | `score_E` | Environment Specification | **0.30** | 40 | 1.5 | Lockfiles, pinned dependencies, container spec, environment bootstrap, declared runtime version |
+| **E** | `score_E` | Environment Specification | **0.30** | 40 | 1.5 | Lockfiles (`renv.lock`), pinned dependencies, container spec, environment bootstrap (`install.R`, `DESCRIPTION`), declared R version |
 | **A** | `score_A` | Data Accessibility | **0.25** | 30 | 1.5 | Data described, a pointer to where data lives, acquisition script, workflow orchestration |
 | **D** | `score_D` | Documentation | **0.20** | 20 | 1.2 | README structure, install instructions, usage examples, inline explanation, entry point, docstrings, reuse metadata |
 | **C** | `score_C` | Code Portability | **0.15** | 25 | 1.2 | No absolute paths, resolvable imports, no hardcoded credentials, no silently swallowed errors |
-| **S** | `score_S` | Reproducibility Signals | **0.10** | 30 | 1.2 | Random seeds, linear notebook execution order, tests, expected outputs, CI, externalised config, hardware requirements |
+| **S** | `score_S` | Reproducibility Signals | **0.10** | 30 | 1.2 | Random seeds (`set.seed`), linear notebook execution order, tests, expected outputs, CI, externalised config, hardware requirements |
 
 Weights are expert-informed defaults, not fitted parameters. E and A carry the most weight because dependency problems and inaccessible data are the two dominant execution failure modes, and they use the steeper gate (k = 1.5); D, C and S are quality categories and use a more lenient gate (k = 1.2).
 
@@ -207,7 +223,10 @@ The instructive part is that broom scores low on *both* tiers. RRS = 13.97 flags
 
 Inherited from the published evaluation, and worth stating plainly:
 
-- **Corpus scope.** The 423-repository evaluation used Python/Jupyter repositories drawn from biomedical publications. Generalisability to script-only, R, or compiled-language repositories is untested, and sub-metric applicability varies by domain and programming paradigm. ReproScore-Any removes the pipeline's field-specific logic, but the *rubric's* validation scope is unchanged by that.
+- **Corpus scope.** The 423-repository evaluation used Python/Jupyter repositories drawn from biomedical publications. **The R adaptation has not been validated on a corpus**: the R-specific detectors are tested on constructed fixtures and a handful of repositories (see Validation), not against an independent execution dataset. Treat R scores as informative, not calibrated.
+- **Data accessibility (category A) is not R-aware yet.** It is computed with the original Python-oriented checks.
+- **`.Rmd` / `.qmd` are executed as notebooks** (see above), so knitr-only features are not reproduced.
+- **R version.** The runner's R is used; repositories written for a much older R may fail to install their dependencies or run (the `runtime.txt` date cannot fully reproduce an old R).
 - **Notebook-specific sub-metrics.** `notebook_exec_order` and `inline_explanation_density` are defined in terms of notebooks and do not transfer cleanly to non-notebook repositories.
 - **Static coverage.** Sub-metrics detect artefact *presence*, not semantic correctness. A pinned `requirements.txt` with conflicting constraints scores well on E and still fails at install. The two-tier architecture addresses this structurally rather than by improving the static approximation.
 - **Feature expressivity.** Roughly ten of the 26 sub-metrics return binary values for the large majority of repositories, which limits what the gate can do.
@@ -217,15 +236,29 @@ Inherited from the published evaluation, and worth stating plainly:
 
 ## Quick start
 
+### On GitHub (no installation)
+
+1. Open **Actions → Score Repository → Run workflow** in this repository.
+2. Enter the GitHub URL of a repository with R notebooks.
+3. When the run finishes, the scores are in the run summary and in the `scores` artifact (`scores.json`, `notebooks.json`, execution logs).
+
+The workflow runs on Ubuntu 24.04 with R, Jupyter + IRkernel, renv, remotes, rmarkdown, knitr and jupytext installed. A run takes a few minutes for repositories whose packages are available as binaries; repositories that must compile many packages can take 15 minutes or more.
+
+### Locally
+
+Needs R with `Rscript`, Python 3.10+, Jupyter, and the R packages `IRkernel`, `renv`, `remotes`, `rmarkdown`, `knitr` with `IRkernel::installspec()` done; `pip install jupytext` for `.Rmd`/`.qmd`.
+
 ```bash
-git clone https://github.com/VasundharaShaw/ReproScore-Any.git
-cd ReproScore-Any
-pip install -r requirements.txt
-export GITHUB_API_TOKEN=<your_token>   # raises the GitHub API rate limit
-bash run.sh
+git clone https://github.com/VasundharaShaw/ReproScore-R.git
+cd ReproScore-R
+pip install -r requirements.txt jupytext
+cd execution
+bash run.sh                      # prompts for a repository URL
 ```
 
-Results are written to `output/db/db.sqlite`. The `repo_targets` table holds one row per repository with all scores; `notebook_executions` holds per-notebook execution outcomes.
+On macOS with Homebrew R, packages are built from source, which is slow for large dependency sets such as the tidyverse; the GitHub workflow is the practical target for such repositories.
+
+Results are written to `execution/output/db/db.sqlite`. The `repo_targets` table holds one row per repository with all scores; `notebook_executions` holds per-notebook outcomes.
 
 ### Run the web UI locally
 
@@ -233,16 +266,20 @@ Results are written to `output/db/db.sqlite`. The `repo_targets` table holds one
 python3 app.py
 ```
 
-Then open http://localhost:7860.
+Then open http://localhost:7860. Without a JupyterHub login the app computes **RRS only** (static analysis); ROS and RCS need execution (see below).
 
 ### Run in Docker
 
 ```bash
-docker build -t reproscore-any .
-docker run -p 7860:7860 reproscore-any
+docker build -t reproscore-r .
+docker run -p 7860:7860 reproscore-r
 ```
 
 Set `GRADIO_ROOT_PATH` if serving behind a path prefix (e.g. a JupyterHub-managed service).
+
+### Hugging Face Space
+
+The Space runs `app.py`, built from `requirements.txt`. It computes **RRS** on the Space itself. **ROS/RCS** are only computed when the visitor is logged in to a JupyterHub that spawns a server for the run (`execution/bridge/hub_runner.py`); that server needs an R kernel named `ir` (set `REPROSCORE_R_KERNEL` for another name). Without it the app shows RRS only.
 
 ---
 
@@ -250,33 +287,35 @@ Set `GRADIO_ROOT_PATH` if serving behind a path prefix (e.g. a JupyterHub-manage
 ## Repository layout
 
 ```
-pipeline/             Core pipeline (clone, env build, notebook discovery, execution, scoring)
-pipeline/reproscore/  Vendored ReproScore rubric implementation
-config/               Pipeline configuration
+.github/workflows/    score-repo.yml — the "Score Repository" workflow
+execution/            Bash execution backend (clone, R environment, notebook execution, comparison, DB)
+execution/src/        renv.sh (R environments), r_repos.R (package repositories), repo.sh, notebooks.sh,
+                      find_r_notebooks.py (what counts as an R notebook)
+execution/bridge/     Hub-native execution (JupyterHub) and the DB executor
+execution/tests/      Tests (R repository logic, .Rmd/.qmd flow, categorisation)
+pipeline/             Scoring layer (RRS/ROS/RCS import and scoring)
+pipeline/reproscore/  Vendored ReproScore rubric implementation (R-aware)
 config/rubrics/       Community rubric profiles (default, bioinformatics-v1)
-app.py                Gradio web interface (the Live Scorer)
-run.sh                Entry point for a full pipeline run
-analysis/             Jupyter notebook for exploring results
-docs/                 GitHub Pages site (pipeline overview, dashboard, live scorer, usage)
-binder/               Binder configuration
+app.py, service.py    Gradio web interface (Space, local, JupyterHub service)
 Dockerfile            Containerised deployment
+docs/                 GitHub Pages site
+analysis/             Notebook for exploring results
 ```
 
 ---
 
 ## Validation
 
-The pipeline has been run across disciplines to confirm it is not field-bound:
+Runs of the GitHub workflow on public R repositories (default rubric). These show that the pipeline works end to end; they are **not** a validation of the R rubric.
 
-| Repository | Field | Execution outcome | RRS |
-| --- | --- | --- | --- |
-| `caravangelo/inflation-easy` | Astrophysics | `SUCCESS_WITH_ERRORS` | 18.5 |
-| `alecarones/broom` | Astrophysics | `SUCCESS` | 14.0 |
-| `theislab/single-cell-tutorial` | Biomedicine | Scored successfully | — |
+| Repository | Kind | RRS | ROS | RCS |
+| --- | --- | --- | --- | --- |
+| `IRkernel/IRkernel` | `.ipynb`, `DESCRIPTION` | 54.7 | 67.9 | 63.5 |
+| `binder-examples/rocker` | `.ipynb`, Binder `install.R` | 22.8 | 88.0 | 66.1 |
 
-**Note the ordering.** `broom` executes cleanly and scores *lower* than `inflation-easy`, which fails on two of its notebooks. This is not a defect in the rubric — it is the two-tier design doing its job. Readiness and outcome are distinct properties, and a repository can be well-organised and broken, or scruffy and functional.
+Note the ordering in the first two rows: `binder-examples/rocker` runs cleanly (ROS 88.0) but scores low on readiness (RRS 22.8) because it declares little; `IRkernel/IRkernel` has one notebook that fails by design. This is the two-tier design doing its job: readiness and outcome are distinct properties.
 
-Two failure modes dominate execution: **data files not committed to the repository** (`FILE_ERROR`) and **non-pip system dependencies** such as LaTeX or compilers (`OTHER_ERROR`).
+Tests: `execution/tests/test_r_repos.sh` (package repositories, `runtime.txt`), `execution/tests/test_rmd_qmd.sh` (`.Rmd`/`.qmd` flow), `execution/tests/test_db_executor_source_docs.py` (Hub executor), `pipeline/tests/test_rrs_*_r.py` (R-aware RRS).
 
 ---
 
@@ -288,7 +327,7 @@ The scoring framework is described in:
 
 Reference implementation, rubric profiles and per-repository provenance records: https://doi.org/10.5281/zenodo.20154206 · [Software Heritage archive](https://archive.softwareheritage.org/swh:1:rev:5b4de0124a482d6266c39b0538a8e8da75cd68fa;origin=https://github.com/myVSR/reproscore)
 
-This repository (ReproScore-Any) is a field-agnostic pipeline built around that framework; the rubric implementation under `pipeline/reproscore/` is vendored from it.
+This repository (ReproScore-R) is an R-language pipeline built around that framework; the rubric implementation under `pipeline/reproscore/` is vendored from it and extended with R-aware checks.
 
 ### Foundational work
 
@@ -310,7 +349,7 @@ The `notebook_exec_order` and `markdown_code_ratio` sub-metrics are grounded in 
 
 ## Origins
 
-ReproScore-Any generalises [Reproducibility_Astro](https://github.com/VasundharaShaw/Reproducibility_Astro), an astrophysics-specific reproducibility pipeline, by removing all discipline-bound logic. Both are developed as part of the **Jupyter4NFDI** initiative.
+ReproScore-R derives from [ReproScore-Any](https://github.com/VasundharaShaw/ReproScore-Any), the Python pipeline, which in turn generalises [Reproducibility_Astro](https://github.com/VasundharaShaw/Reproducibility_Astro). All are developed as part of the **Jupyter4NFDI** initiative.
 
 ## Acknowledgements
 

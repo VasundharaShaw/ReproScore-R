@@ -38,6 +38,15 @@ except Exception:
 
 REPO_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT))
+
+# R notebook discovery (.ipynb with an R kernel, .Rmd/.qmd with R chunks) is shared
+# with the GitHub-Actions pipeline; loaded by path so it works with or without the
+# execution/ package being importable (it is absent on the lightweight HF Space).
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "find_r_notebooks", REPO_ROOT / "execution" / "src" / "find_r_notebooks.py")
+_frn = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_frn)
+R_KERNEL = os.environ.get("REPROSCORE_R_KERNEL", "ir")   # kernel name on the Hub server
 NOTEBOOK_TIMEOUT = 120
 MAX_NOTEBOOKS = 5
 
@@ -79,13 +88,20 @@ questions and are not interchangeable.</p>
 <div class="callout"><b>A high RRS does not predict that a repository will run.</b>
 Readiness and outcome are measured separately because they diverge. See the caveat at the bottom.</div>
 
+<h3>R repositories</h3>
+<p>ReproScore-R reads the R ecosystem's own conventions: <code>renv.lock</code>,
+<code>DESCRIPTION</code>, Binder's <code>install.R</code> and <code>runtime.txt</code>
+(also under <code>.binder/</code> or <code>binder/</code>), <code>library()</code> /
+<code>pkg::fn</code> usage, <code>set.seed()</code>. R notebooks are <code>.ipynb</code> files with an R
+kernel, plus <code>.Rmd</code> and <code>.qmd</code> documents with R chunks.</p>
+
 <h3>RRS — Reproducibility Readiness Score (0–100)</h3>
 <p>Computed from the repository's files alone. No code is run. 26 sub-metrics are
 grouped into five categories:</p>
 <table>
   <tr><th></th><th>Category</th><th class="num">Weight</th><th>What it looks for</th></tr>
   <tr><td class="key">E</td><td>Environment Specification</td><td class="num"><b>0.30</b></td>
-      <td>Lockfiles, pinned dependencies, container spec, environment bootstrap, declared Python version</td></tr>
+      <td>Lockfiles, pinned dependencies, container spec, environment bootstrap, declared R version (<code>renv.lock</code>, <code>DESCRIPTION</code>, <code>runtime.txt</code>)</td></tr>
   <tr><td class="key">A</td><td>Data Accessibility</td><td class="num"><b>0.25</b></td>
       <td>Data described, a pointer to where data lives, acquisition script, workflow orchestration</td></tr>
   <tr><td class="key">D</td><td>Documentation</td><td class="num"><b>0.20</b></td>
@@ -231,7 +247,7 @@ def build_summary(repo_name, scores, nb_count, ros_pending):
 
 | Category | Weight | Score | What it looks for |
 |---|---|---|---|
-| **E** — Environment | 0.30 | {_fmt(scores.get('score_E'))} | Lockfiles, pinned deps, container spec, Python version |
+| **E** — Environment | 0.30 | {_fmt(scores.get('score_E'))} | Lockfiles (renv.lock), DESCRIPTION / install.R, container spec, R version |
 | **A** — Data | 0.25 | {_fmt(scores.get('score_A'))} | Data described, pointer to data, acquisition script |
 | **D** — Documentation | 0.20 | {_fmt(scores.get('score_D'))} | README, install steps, usage examples, entry point |
 | **C** — Code Portability | 0.15 | {_fmt(scores.get('score_C'))} | No absolute paths, resolvable imports, no secrets |
@@ -347,12 +363,9 @@ def run_pipeline(github_url, progress=gr.Progress(), request: gr.Request = None)
             logs.append(f"[exec] bridge import failed at startup: {_BRIDGE_IMPORT_ERROR}")
         if hub_token and run_execution_on_hub is not None and import_execution is not None:
             try:
-                nb_paths = sorted(
-                    str(p.relative_to(repo_dir))
-                    for p in repo_dir.rglob("*.ipynb")
-                    if ".ipynb_checkpoints" not in p.parts)
+                nb_paths = _frn.discover(str(repo_dir))
                 if not nb_paths:
-                    raise RuntimeError("no notebooks found in repo")
+                    raise RuntimeError("no R notebooks (.ipynb with R kernel, .Rmd, .qmd) found in repo")
                 logs.append(f"Executing on JupyterHub ({len(nb_paths)} notebook(s)) ...")
                 exec_db = tmpdir / "_exec.sqlite"
                 def _st(elapsed, status):
@@ -360,7 +373,8 @@ def run_pipeline(github_url, progress=gr.Progress(), request: gr.Request = None)
                              desc=f"Spawning server ({status}, {elapsed}s)...")
                 summary = run_execution_on_hub(
                     token=hub_token, repo=repo_slug, notebook_paths=nb_paths,
-                    exec_db=str(exec_db), on_status=_st, on_log=logs.append)
+                    exec_db=str(exec_db), kernel_name=R_KERNEL,
+                    on_status=_st, on_log=logs.append)
                 progress(0.85, desc="Importing execution evidence...")
                 import_execution(str(exec_db), str(db_path))
                 progress(0.90, desc="Scoring ROS/RCS...")
@@ -463,11 +477,12 @@ def show_my_scopes(request: gr.Request):
     return "\n".join(lines)
 
 
-with gr.Blocks(title="ReproScore") as demo:
+with gr.Blocks(title="ReproScore-R") as demo:
     gr.HTML(
         "<div style='text-align:center;padding:1rem'>"
-        "<h1>🔬 ReproScore</h1>"
-        "<p>Score any GitHub repository for Jupyter notebook reproducibility.</p>"
+        "<h1>🔬 ReproScore-R</h1>"
+        "<p>Score any GitHub repository with R notebooks "
+        "(<code>.ipynb</code> with an R kernel, <code>.Rmd</code>, <code>.qmd</code>) for reproducibility.</p>"
         "<p style='font-size:0.9em;opacity:0.75;margin-top:0.4rem'>"
         "Three scores: <b>RRS</b> (is it set up to be reproducible?) · "
         "<b>ROS</b> (did it run?) · <b>RCS</b> (composite). "
@@ -480,8 +495,9 @@ with gr.Blocks(title="ReproScore") as demo:
         with gr.Column(scale=1, min_width=120):
             run_btn = gr.Button("🚀 Score Repo", variant="primary")
     gr.Examples(
-        examples=[["https://github.com/caravangelo/inflation-easy"],
-                  ["https://github.com/alecarones/broom"]],
+        examples=[["https://github.com/IRkernel/IRkernel"],
+                  ["https://github.com/binder-examples/rocker"],
+                  ["https://github.com/matthewfeickert/R-in-Jupyter-with-Binder"]],
         inputs=url_input,
     )
     with gr.Tabs():
@@ -494,6 +510,11 @@ with gr.Blocks(title="ReproScore") as demo:
             nb_table = gr.Dataframe(
                 headers=["Notebook","Status","Duration","Cells","Errors","Repro Score"],
                 interactive=False,
+            )
+            gr.Markdown(
+                "**Repro Score** for an `.ipynb` compares the re-run with the outputs stored in the "
+                "notebook. `.Rmd`/`.qmd` documents have no stored outputs, so they are run twice and "
+                "the two runs are compared (determinism)."
             )
         with gr.TabItem("ℹ️ How to read these scores"):
             gr.HTML(SCORE_LEGEND_HTML)

@@ -1,5 +1,5 @@
 """
-service.py — JupyterHub Service entry point for ReproScore-Any.
+service.py — JupyterHub Service entry point for ReproScore-R.
 
 Serves the same Gradio app as app.py, but behind JupyterHub's OAuth.
 JupyterHub is the OAuth provider; this service is the OAuth client.

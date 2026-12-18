@@ -40,7 +40,7 @@ jobs:
       - name: Base Python tooling (jupyter, RRS scorer, notebook compare)
         run: |
           python3 -m pip install --upgrade pip
-          pip install jupyter nbconvert nbformat nbclient nbdime
+          pip install jupyter nbconvert nbformat nbclient nbdime jupytext
           pip install -r requirements.txt
 
       - name: R harness (IRkernel, renv, remotes, rmarkdown, knitr)
@@ -50,36 +50,14 @@ jobs:
           jupyter kernelspec list
           Rscript -e 'for (p in c("IRkernel","renv","remotes","rmarkdown","knitr")) stopifnot(requireNamespace(p, quietly = TRUE))'
 
-      - name: Discover R notebooks
+      - name: Discover R notebooks (.ipynb with R kernel, .Rmd, .qmd)
         id: discover
         run: |
           rm -rf /tmp/probe
           git clone --depth 1 "${{ github.event.inputs.repo_url }}" /tmp/probe
-          NBS=$(python3 - <<'PY'
-          import json, os
-          root = "/tmp/probe"
-          found = []
-          for d, dirs, files in os.walk(root):
-              dirs[:] = [x for x in dirs if x not in (".git", ".ipynb_checkpoints")]
-              for f in files:
-                  if not f.endswith(".ipynb") or f.endswith("_output.ipynb"):
-                      continue
-                  path = os.path.join(d, f)
-                  try:
-                      nb = json.load(open(path, encoding="utf-8"))
-                  except Exception:
-                      continue
-                  md = nb.get("metadata", {})
-                  ks = md.get("kernelspec", {}) or {}
-                  li = md.get("language_info", {}) or {}
-                  lang = (ks.get("language") or li.get("name") or "").lower()
-                  if lang == "r" or ks.get("name") == "ir":
-                      found.append(os.path.relpath(path, root))
-          print(";".join(sorted(found)))
-          PY
-          )
+          NBS=$(python3 execution/src/find_r_notebooks.py /tmp/probe)
           if [ -z "$NBS" ]; then
-            echo "::error::No R-kernel .ipynb notebooks found in repo"; exit 1
+            echo "::error::No R notebooks (.ipynb with R kernel, .Rmd or .qmd with R chunks) found in repo"; exit 1
           fi
           echo "notebooks=$NBS" >> "$GITHUB_OUTPUT"
           echo "Discovered R notebooks: $NBS"

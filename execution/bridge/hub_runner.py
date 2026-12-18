@@ -11,7 +11,7 @@ from .db_executor import run_repo_executions
 
 def run_execution_on_hub(*, token, repo, notebook_paths, exec_db,
                          hub=_spawn.HUB, system=_spawn.DEFAULT_SYSTEM,
-                         flavor=_spawn.DEFAULT_FLAVOR, cell_timeout=300.0,
+                         flavor=_spawn.DEFAULT_FLAVOR, kernel_name="ir", cell_timeout=300.0,
                          startup_timeout=120.0, verify=True,
                          on_status=None, on_log=None):
     """Spawn a server, execute notebook_paths via the bridge, tear down.
@@ -35,8 +35,8 @@ def run_execution_on_hub(*, token, repo, notebook_paths, exec_db,
         summary = run_repo_executions(
             server_base=info["server_base"], token=token, repo=repo,
             notebook_paths=notebook_paths, db_file=exec_db,
-            cell_timeout=cell_timeout, startup_timeout=startup_timeout,
-            verify=verify)
+            kernel_name=kernel_name, cell_timeout=cell_timeout,
+            startup_timeout=startup_timeout, verify=verify)
         log(f"Execution done: run_status={summary.get('run_status')}, "
             f"{len(summary.get('notebooks', []))} notebook(s).")
         return summary

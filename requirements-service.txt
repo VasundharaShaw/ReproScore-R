@@ -13,3 +13,6 @@ gradio==6.20.0
 jupyterhub==5.5.0
 fastapi==0.139.0
 uvicorn==0.51.0
+
+# Hub execution converts .Rmd/.qmd documents to notebooks (db_executor.py).
+jupytext>=1.16

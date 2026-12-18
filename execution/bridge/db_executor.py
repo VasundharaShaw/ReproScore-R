@@ -235,7 +235,7 @@ class _KernelSession:
     reaches the server API through the Hub proxy.
     """
 
-    def __init__(self, server_base, token, kernel_name="python3", verify=True):
+    def __init__(self, server_base, token, kernel_name="ir", verify=True):
         self.server_base = server_base.rstrip("/") + "/"
         self.token = token
         self.kernel_name = kernel_name
@@ -379,7 +379,78 @@ def _load_notebook(server_base, token, path, verify=True):
     return nbformat.reads(json.dumps(model["content"]), as_version=4)
 
 
-def _execute_notebook(server_base, token, path, kernel_name="python3",
+SOURCE_EXTS = (".rmd", ".qmd")
+
+
+def _is_source_doc(path):
+    """.Rmd/.qmd documents: no committed outputs, executed twice (see below)."""
+    return path.lower().endswith(SOURCE_EXTS)
+
+
+def _load_source_doc(server_base, token, path, kernel_name, verify=True):
+    """Fetch an .Rmd/.qmd as text and convert it to a notebook (jupytext)."""
+    import jupytext  # imported lazily: only the Hub execution path needs it
+    base = server_base.rstrip("/") + "/"
+    r = requests.get(base + "api/contents/" + path.lstrip("/"),
+                     headers={"Authorization": f"token {token}"},
+                     params={"type": "file", "format": "text", "content": "1"},
+                     verify=verify, timeout=60)
+    r.raise_for_status()
+    text = r.json().get("content")
+    if text is None:
+        raise ValueError(f"cannot read {path}")
+    # "Rmd" reader for .qmd too: jupytext's own qmd reader needs the quarto CLI.
+    nb = jupytext.reads(text, fmt="Rmd")
+    nb.metadata["kernelspec"] = {"name": kernel_name, "language": "R",
+                                 "display_name": kernel_name}
+    return nbformat.reads(nbformat.writes(nb), as_version=4)
+
+
+def _run_cells(server_base, token, nb, kernel_name, cell_timeout, startup_timeout, verify):
+    """Execute the code cells of nb in a fresh kernel, filling in outputs.
+    Returns (total, executed, transport_failed, fail_reason)."""
+    code_cells = [c for c in nb.cells
+                  if c.cell_type == "code" and c.get("source", "").strip()]
+    total = len(code_cells)
+    executed = 0
+    kern = _KernelSession(server_base, token, kernel_name=kernel_name, verify=verify)
+    try:
+        kern.start(startup_timeout=startup_timeout)
+    except Exception as e:
+        return total, 0, True, f"KernelStartError:{type(e).__name__}"
+    try:
+        for cell in code_cells:
+            outputs, ran, timed_out = kern.execute(cell.source, cell_timeout=cell_timeout)
+            cell["outputs"] = outputs
+            if ran:
+                executed += 1
+            else:
+                return total, executed, True, ("TimeoutError" if timed_out else "KernelDeadError")
+    finally:
+        kern.close()
+    return total, executed, False, None
+
+
+def _execute_source_doc(server_base, token, path, kernel_name, cell_timeout,
+                        startup_timeout, verify):
+    """.Rmd/.qmd: run twice in fresh kernels. Run 1 plays the role of the
+    "committed" notebook, run 2 is the executed one, so the determinism metric
+    compares two runs of the same code (there are no stored outputs to compare
+    with). Same return shape as _execute_notebook."""
+    t0 = time.time()
+    nb = _load_source_doc(server_base, token, path, kernel_name, verify=verify)
+    first = copy.deepcopy(nb)
+    total, executed, failed, reason = _run_cells(
+        server_base, token, first, kernel_name, cell_timeout, startup_timeout, verify)
+    if failed:
+        return first, first, total, executed, True, reason, time.time() - t0
+    t1 = time.time()
+    total, executed, failed, reason = _run_cells(
+        server_base, token, nb, kernel_name, cell_timeout, startup_timeout, verify)
+    return first, nb, total, executed, failed, reason, time.time() - t1
+
+
+def _execute_notebook(server_base, token, path, kernel_name="ir",
                       cell_timeout=300.0, startup_timeout=120.0, verify=True):
     """Run one notebook in a fresh kernel. Return (original_nb, executed_nb,
     total, executed, transport_failed, fail_reason, duration).
@@ -387,6 +458,9 @@ def _execute_notebook(server_base, token, path, kernel_name="python3",
     original_nb is the committed notebook (author's stored outputs), preserved
     before execution overwrites cell outputs; the diff for the determinism
     metric (Phase 2) is committed-vs-reexecuted."""
+    if _is_source_doc(path):
+        return _execute_source_doc(server_base, token, path, kernel_name,
+                                   cell_timeout, startup_timeout, verify)
     t0 = time.time()
     nb = _load_notebook(server_base, token, path, verify=verify)
     original_nb = copy.deepcopy(nb)  # committed outputs, kept for the diff
@@ -497,7 +571,7 @@ def _insert_execution(con, run_id, repository_id, notebook_id, notebook_name, ur
 # Orchestrator
 # ---------------------------------------------------------------------------
 def run_repo_executions(*, server_base, token, repo, notebook_paths, db_file,
-                        url=None, kernel_name="python3", cell_timeout=300.0,
+                        url=None, kernel_name="ir", cell_timeout=300.0,
                         startup_timeout=120.0, verify=True, compute_metrics=True):
     """Execute every notebook and write the tables. Returns a summary dict.
 
@@ -600,7 +674,7 @@ def _main():
     ap.add_argument("--notebooks", nargs="+", required=True,
                     help="relative notebook paths inside the repo")
     ap.add_argument("--db", required=True, help="path to execution/output/db/db.sqlite")
-    ap.add_argument("--kernel-name", default="python3")
+    ap.add_argument("--kernel-name", default="ir")
     ap.add_argument("--cell-timeout", type=float, default=300.0)
     ap.add_argument("--startup-timeout", type=float, default=120.0)
     ap.add_argument("--no-verify", action="store_true", help="disable TLS verification")

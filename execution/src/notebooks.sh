@@ -27,6 +27,10 @@ compare_notebook_outputs() {
         notebook_dir=$(dirname "$NOTEBOOK_PATH")
         base_name=$(basename "$NOTEBOOK_PATH" .ipynb)
         original_notebook="$REPO_DIR/$NOTEBOOK_PATH"
+        # .Rmd/.qmd: no committed outputs; compare run 1 with run 2 (see renv.sh)
+        case "${NOTEBOOK_PATH,,}" in
+            *.rmd|*.qmd) original_notebook="$REPO_DIR/${notebook_dir}/${base_name}_first.ipynb" ;;
+        esac
         executed_notebook="$REPO_DIR/${notebook_dir}/${base_name}_output.ipynb"
         comparison_result_file="${COMP_DIR}/${base_name}_comparison.json"
         NOTEBOOK_ID=$(get_notebook_id_from_db "$NOTEBOOK_PATH")

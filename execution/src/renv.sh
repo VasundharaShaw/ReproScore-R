@@ -56,6 +56,10 @@ check_r_harness() {
     command -v Rscript >/dev/null 2>&1 || missing="$missing Rscript"
     command -v jupyter >/dev/null 2>&1 || missing="$missing jupyter"
 
+    if echo "${NOTEBOOK_PATHS:-}" | grep -qiE '\.(rmd|qmd)(;|$)'; then
+        command -v jupytext >/dev/null 2>&1 || missing="$missing jupytext"
+    fi
+
     if [ -z "$missing" ]; then
         local pkg
         for pkg in IRkernel renv remotes rmarkdown knitr; do
@@ -375,6 +379,66 @@ setup_r_env() {
 
 
 # -----------------------------------------------------------------------------
+# _nbconvert_execute <dir> <input.ipynb> <output.ipynb>   (exit code of nbconvert)
+# -----------------------------------------------------------------------------
+_nbconvert_execute() {
+    local dir="$1" in_nb="$2" out_nb="$3" timeout_cmd=""
+    command -v timeout >/dev/null 2>&1 && timeout_cmd="timeout $NB_TIMEOUT"
+    (
+        cd "$dir"
+        $timeout_cmd jupyter nbconvert \
+            --to notebook --execute --allow-errors \
+            --ExecutePreprocessor.kernel_name="$R_KERNEL_NAME" \
+            --ExecutePreprocessor.timeout="$NB_CELL_TIMEOUT" \
+            "$in_nb" --output "$out_nb" >> "$LOG_FILE" 2>&1
+    )
+}
+
+# -----------------------------------------------------------------------------
+# _run_source_notebook <full_path> <notebook_path>
+# .Rmd/.qmd have no saved outputs to compare against, so they are converted to
+# a notebook (jupytext), executed TWICE in the R kernel, and the two runs are
+# compared: that measures determinism (same code, same environment, same
+# results) instead of agreement with outputs that were never committed.
+#   <base>_src.ipynb     converted, not executed
+#   <base>_first.ipynb   run 1  -> plays the role of the "original" in the comparison
+#   <base>_output.ipynb  run 2  -> the executed notebook
+# Sets SRC_NB_DURATION and SRC_NB_STATUS (EXEC_FAIL | SUCCESS | SUCCESS_WITH_ERRORS).
+# -----------------------------------------------------------------------------
+_run_source_notebook() {
+    local full_path="$1" nb_path="$2" dir base t0 t1
+    dir=$(dirname "$full_path"); base=$(basename "$nb_path")
+    SRC_NB_DURATION=0; SRC_NB_STATUS="EXEC_FAIL"
+
+    # --from Rmd for both: jupytext's own qmd reader needs the quarto CLI, while
+    # R chunks (```{r}) and "#| option" lines read fine through the Rmd reader.
+    # Reading from stdin also stops jupytext from guessing the format from a
+    # ".qmd" extension.
+    if ! jupytext --from Rmd --to ipynb --set-kernel "$R_KERNEL_NAME" \
+            --output "$dir/${base}_src.ipynb" - < "$full_path" >> "$LOG_FILE" 2>&1 \
+        || [ ! -f "$dir/${base}_src.ipynb" ]; then
+        log "[RENV] Could not convert $nb_path to a notebook (jupytext)"
+        return 1
+    fi
+    log "[RENV]   run 1/2: $nb_path"
+    _nbconvert_execute "$dir" "${base}_src.ipynb" "${base}_first.ipynb" || true
+    [ -f "$dir/${base}_first.ipynb" ] || { log "[RENV] Run 1 produced no output for $nb_path"; return 1; }
+
+    log "[RENV]   run 2/2: $nb_path"
+    t0=$(date +%s)
+    _nbconvert_execute "$dir" "${base}_src.ipynb" "${base}_output.ipynb" || true
+    t1=$(date +%s); SRC_NB_DURATION=$(( t1 - t0 ))
+    [ -f "$dir/${base}_output.ipynb" ] || { log "[RENV] Run 2 produced no output for $nb_path"; return 1; }
+
+    if grep -q '"output_type": "error"' "$dir/${base}_output.ipynb"; then
+        SRC_NB_STATUS="SUCCESS_WITH_ERRORS"
+    else
+        SRC_NB_STATUS="SUCCESS"
+    fi
+    return 0
+}
+
+# -----------------------------------------------------------------------------
 # run_in_r_env()
 # Executes each R-kernel notebook in NOTEBOOK_PATHS with nbconvert, using the
 # IRkernel. Writes the same status lines to the exec log as pyenv.sh did, so
@@ -413,6 +477,19 @@ run_in_r_env() {
             echo "EXEC_FAIL|$REPO_NAME|$NOTEBOOK_PATH|0|NOTEBOOK_NOT_FOUND" | tee -a "$EXEC_LOG"
             continue
         fi
+
+        case "${NOTEBOOK_PATH,,}" in
+            *.rmd|*.qmd)
+                log "[RENV] Executing R document (twice, for determinism): $NOTEBOOK_PATH"
+                if _run_source_notebook "$full_path" "$NOTEBOOK_PATH"; then
+                    any_executed=true
+                    log "[RENV] Document executed ($SRC_NB_STATUS): $NOTEBOOK_PATH"
+                    echo "$SRC_NB_STATUS|$REPO_NAME|$NOTEBOOK_PATH|$SRC_NB_DURATION" | tee -a "$EXEC_LOG"
+                else
+                    echo "EXEC_FAIL|$REPO_NAME|$NOTEBOOK_PATH|$SRC_NB_DURATION" | tee -a "$EXEC_LOG"
+                fi
+                continue ;;
+        esac
 
         local notebook_dir base_name output_nb
         notebook_dir=$(dirname "$full_path")

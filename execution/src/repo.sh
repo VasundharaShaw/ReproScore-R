@@ -24,25 +24,13 @@ WHERE id=$1;
 EOF
 }
 
-# True (exit 0) if the .ipynb declares an R kernel. Checks, in order,
-# metadata.kernelspec.language, metadata.kernelspec.name ("ir"), and
-# metadata.language_info.name. Unreadable / non-JSON files are not R.
+# True (exit 0) if $1 is an R notebook: an .ipynb with an R kernel, or an
+# .Rmd/.qmd with R code chunks (rules live in find_r_notebooks.py).
 is_r_notebook() {
-    python3 - "$1" <<'PYEOF'
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        md = json.load(f).get("metadata", {}) or {}
-except Exception:
-    sys.exit(1)
-ks = md.get("kernelspec", {}) or {}
-li = md.get("language_info", {}) or {}
-lang = (ks.get("language") or li.get("name") or "").strip().lower()
-sys.exit(0 if lang == "r" or (ks.get("name") or "").strip().lower() == "ir" else 1)
-PYEOF
+    python3 "$PROJECT_ROOT/src/find_r_notebooks.py" --check "$1"
 }
 
-# Keeps only the R-kernel notebooks from a semicolon-separated list of paths
+# Keeps only the R notebooks from a semicolon-separated list of paths
 # (relative to $1). Prints the filtered semicolon-separated list.
 filter_r_notebooks() {
     local repo_dir="$1" paths="$2" kept="" nb
@@ -55,7 +43,7 @@ filter_r_notebooks() {
         elif is_r_notebook "$repo_dir/$nb"; then
             [ -n "$kept" ] && kept="${kept};${nb}" || kept="$nb"
         else
-            log "[REPO] Skipping (not an R kernel): $nb" >&2
+            log "[REPO] Skipping (not an R notebook): $nb" >&2
         fi
     done
     echo "$kept"
@@ -94,8 +82,8 @@ insert_notebooks_from_paths() {
             nb_path=$(echo "$nb_path" | sed 's|https://github.com/[^/]*/[^/]*/blob/[^/]*/||')
         fi
 
-        # Only register .ipynb files
-        [[ "$nb_path" != *.ipynb ]] && continue
+        # Only register notebooks: .ipynb, .Rmd, .qmd (any case)
+        case "${nb_path,,}" in *.ipynb|*.rmd|*.qmd) ;; *) continue ;; esac
 
         local existing
         existing=$(sqlite3 "$DB_FILE" \
@@ -150,16 +138,11 @@ process_repo() {
 
     # Discover notebooks if none were provided
     if [ -z "$NOTEBOOK_PATHS" ]; then
-        log "[REPO] No notebook paths provided — auto-discovering .ipynb files..."
-        discovered=""
-        while IFS= read -r nb; do
-            rel="${nb#$REPO_DIR/}"
-            [ -n "$discovered" ] && discovered="${discovered};${rel}" || discovered="$rel"
-        done < <(find "$REPO_DIR" -name "*.ipynb" \
-                    -not -path "*/.ipynb_checkpoints/*" -not -name "*_output.ipynb" | sort)
+        log "[REPO] No notebook paths provided — auto-discovering R notebooks (.ipynb, .Rmd, .qmd)..."
+        discovered=$(python3 "$PROJECT_ROOT/src/find_r_notebooks.py" "$REPO_DIR")
 
         if [ -z "$discovered" ]; then
-            finalize_repository_run "$RUN_ID" "NO_NOTEBOOKS" "No .ipynb files found in repo" "$(elapsed_sec "$REPO_START_TIME")"
+            finalize_repository_run "$RUN_ID" "NO_NOTEBOOKS" "No R notebooks (.ipynb, .Rmd, .qmd) found in repo" "$(elapsed_sec "$REPO_START_TIME")"
             return 0
         fi
         NOTEBOOK_PATHS="$discovered"
@@ -168,7 +151,7 @@ process_repo() {
     # Keep only R-kernel notebooks (applies to discovered AND user-supplied paths)
     NOTEBOOK_PATHS=$(filter_r_notebooks "$REPO_DIR" "$NOTEBOOK_PATHS")
     if [ -z "$NOTEBOOK_PATHS" ]; then
-        finalize_repository_run "$RUN_ID" "NO_R_NOTEBOOKS" "No R-kernel notebooks found in repo" "$(elapsed_sec "$REPO_START_TIME")"
+        finalize_repository_run "$RUN_ID" "NO_R_NOTEBOOKS" "No R notebooks found in repo" "$(elapsed_sec "$REPO_START_TIME")"
         return 0
     fi
     log "[REPO] R notebooks: $NOTEBOOK_PATHS"

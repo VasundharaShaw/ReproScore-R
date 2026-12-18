@@ -47,6 +47,13 @@ RUN curl https://pyenv.run | bash
 ENV PYENV_ROOT="/root/.pyenv"
 ENV PATH="$PYENV_ROOT/bin:$PYENV_ROOT/shims:$PATH"
 
+# NOTE (ReproScore-R): notebooks are NOT executed in this container. ROS/RCS
+# execution runs on a JupyterHub server spawned per request
+# (execution/bridge/hub_runner.py); that server needs an R kernel ("ir",
+# override with REPROSCORE_R_KERNEL). This image orchestrates and runs the static
+# RRS analysis, which is pure Python. pyenv above is inherited from
+# ReproScore-Any and is not used for R repositories.
+
 # Create output directories
 RUN mkdir -p /app/output/db /app/output/logs /app/output/csv /app/output/cloned_repos
 

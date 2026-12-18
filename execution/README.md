@@ -1,27 +1,26 @@
-# Containing the Reproducibility Gap
+# ReproScore-R — execution backend
 
-**Automated Repository-Level Reproducibility Assessment for Scholarly Jupyter Notebooks**
+**Automated repository-level reproducibility assessment for R notebooks (`.ipynb` with an R kernel, `.Rmd`, `.qmd`)**
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Platform: NFDI JupyterHub](https://img.shields.io/badge/platform-NFDI%20JupyterHub-orange.svg)](https://hub.nfdi-jupyter.de)
 
 ---
 
 ## Overview
 
-This pipeline automatically clones GitHub repositories containing Jupyter notebooks, re-executes them in isolated Python environments, and measures how reproducible the results are. It is designed to run on the **[NFDI JupyterHub](https://hub.nfdi-jupyter.de)** — no local Docker installation needed.
-
-Results are stored in a SQLite database for downstream analysis.
+This is the bash execution backend of ReproScore-R. It clones a GitHub repository, builds an isolated R package library from what the repository declares, re-executes its R notebooks, and measures how reproducible the results are. Results go to a SQLite database that the scoring layer (`../pipeline/`) turns into RRS / ROS / RCS. In the project it is driven by the GitHub workflow `.github/workflows/score-repo.yml`; it can also be run by hand.
 
 ### What it does
 
-1. **Clones** a GitHub repository containing Jupyter notebooks
-2. **Detects** the required Python version from the repo's metadata
-3. **Creates** an isolated pyenv + venv environment per repository
-4. **Executes** each notebook via `nbconvert`
-5. **Compares** original vs. re-executed outputs
-6. **Stores** cell-level reproducibility scores in a SQLite database
+1. **Clones** a GitHub repository
+2. **Discovers** R notebooks (`src/find_r_notebooks.py`): `.ipynb` with an R kernel, `.Rmd` / `.qmd` with R chunks
+3. **Detects** the declared R environment (`renv.lock`, `DESCRIPTION`, `install.R`, `runtime.txt`, in the root, `.binder/` or `binder/`)
+4. **Creates** an isolated package library per repository (`~/.repo_rlibs/<repo>`)
+5. **Executes** each notebook in the `ir` kernel (`.Rmd` / `.qmd`: converted with jupytext and executed twice)
+6. **Compares** the re-run with the stored outputs (`.Rmd` / `.qmd`: run 1 vs. run 2)
+7. **Stores** cell-level reproducibility scores and execution outcomes in a SQLite database
+
+---
 
 ---
 
@@ -60,9 +59,10 @@ CPRPMC_test/
 │   ├── logs/                # Per-repo execution logs
 │   └── comparisons/         # JSON comparison reports
 ├── src/                     # Shell library functions
-│   ├── pyenv.sh             # Python version detection + venv isolation
+│   ├── renv.sh              # R environment setup + notebook execution
+│   ├── r_repos.R            # Package repository / runtime.txt snapshot setup
+│   ├── find_r_notebooks.py  # What counts as an R notebook
 │   ├── repo.sh              # Repository cloning and processing
-│   ├── requirements.sh      # Dependency extraction
 │   ├── notebooks.sh         # Notebook execution and comparison logic
 │   ├── db.sh                # Database operations + schema
 │   ├── checks.sh            # Pre-flight validation
@@ -97,9 +97,9 @@ bash run.sh
 Enter a GitHub repository URL directly. You will be asked for:
 
 - **GitHub repo URL** — e.g. `https://github.com/example/repo`
-- **Notebook paths** — semicolon-separated paths to `.ipynb` files within the repo
-- **Setup paths** *(optional)* — paths to `setup.py` files
-- **Requirements paths** *(optional)* — paths to `requirements.txt` files
+- **Notebook paths** — semicolon-separated paths to R notebooks within the repo (`.ipynb`, `.Rmd`, `.qmd`); leave empty to auto-discover them
+- **Setup paths** *(optional, unused for R)*
+- **Requirements paths** *(optional, unused for R)*
 
 ### Mode 2 — Batch mode
 
@@ -109,25 +109,26 @@ Processes repositories from `data/db.sqlite` (the source database containing 524
 
 ## How Environment Isolation Works
 
-Each repository gets its own isolated Python environment via **pyenv + venv**:
+Each repository gets its own package library; the harness (R, Jupyter, IRkernel, renv, remotes, rmarkdown, knitr, jupytext) is injected and shared.
 
-1. Detects the required Python version by checking (in order):
-   - `binder/runtime.txt`
-   - `runtime.txt`
-   - `.python-version`
-   - `setup.py` / `setup.cfg` `python_requires` field
-   - Falls back to Python 3.10
-2. Installs that Python version via pyenv if not already present
-3. Creates a fresh virtual environment under `~/.repo_venvs/<repo-name>/`
-4. Installs the repo's dependencies into the venv
-5. Executes all notebooks inside the venv
-6. Cleans up the venv after execution
+1. Looks for the declaration in this order (each in the root, `.binder/`, `binder/`):
+   - `renv.lock` → `renv::restore()`
+   - `DESCRIPTION` → `remotes::install_deps()`, then `install.R` if present (Binder order)
+   - `install.R` alone
+   - nothing → scans the notebooks for `library()` / `require()` / `pkg::fn` and installs those
+2. Package repository (`src/r_repos.R`): guarantees a CRAN mirror; on Linux prefers the Posit Package Manager's prebuilt binaries; a `runtime.txt` date selects a snapshot **only if** it offers binaries (otherwise current packages are used and the log says so). `renv.lock` repositories ignore the date.
+3. If installing from a snapshot fails, it retries once with current packages.
+4. `install.R` files that use `devtools` get it installed first (Binder's base image provides it).
+5. Executes all notebooks with `R_LIBS_USER` pointing at the repo library plus the harness libraries
+6. Cleans up the library afterwards
+
+Failure types written to the database include `RENV_RESTORE_FAIL`, `DESCRIPTION_INSTALL_FAIL`, `INSTALL_SCRIPT_FAIL`, `HARNESS_MISSING` and per-notebook error categories.
 
 ---
 
 ## Configuration
 
-Edit `config/config.sh` or set environment variables before running:
+Edit `config/config.sh` or set environment variables before running (`NB_CELL_TIMEOUT`, `NB_TIMEOUT`, `R_KERNEL_NAME`, `R_USE_SNAPSHOT`, `R_SNAPSHOT_ALLOW_SOURCE`, `R_BINARY_LATEST`):
 
 ```bash
 export TARGET_COUNT=20    # Override batch size (default: 10)
